@@ -10,6 +10,12 @@ import Foundation
 import AppKit
 import SwiftUI
 
+private final class OverlayPanel: NSPanel {
+    // A borderless panel normally cannot become key. The adjustable preview
+    // needs to receive the first click so its header can start a native drag.
+    override var canBecomeKey: Bool { true }
+}
+
 @MainActor
 final class OverlayManager: NSObject, ObservableObject {
     static let shared = OverlayManager()
@@ -33,40 +39,63 @@ final class OverlayManager: NSObject, ObservableObject {
         hostingView?.rootView = OverlayPreviewView(text: text, adjustable: isAdjustable)
     }
 
-    func apply(_ next: OverlayPresentation) {
-        guard next != presentation else { return }
+    func apply(_ next: OverlayPresentation, below settingsWindow: NSWindow? = nil) {
+        guard next != presentation else {
+            if next == .settingsPreview { placeBehindSettings(settingsWindow) }
+            return
+        }
         presentation = next
         if next == .hidden {
             panel?.orderOut(nil)
             return
         }
 
-        if let panel {
+        if let panel = panel {
             if let hosting = panel.contentView as? DraggableHostingView<OverlayPreviewView> {
                 configureAdjustableBehavior(panel, hosting: hosting)
                 hosting.rootView = OverlayPreviewView(text: memoText, adjustable: isAdjustable)
             }
+            updateLevel(for: next, panel: panel)
             if !panel.isVisible {
                 positionPanelInitial(panel)
                 panel.orderFrontRegardless()
+            } else if next != .settingsPreview {
+                panel.orderFrontRegardless()
             }
+            if next == .settingsPreview { placeBehindSettings(settingsWindow) }
         } else {
             let panel = createOverlayPanel()
             let hosting = createHostingView()
             configurePanel(panel, with: hosting)
+            updateLevel(for: next, panel: panel)
             positionPanelInitial(panel)
             self.panel = panel
             self.hostingView = hosting
             panel.orderFrontRegardless()
+            if next == .settingsPreview { placeBehindSettings(settingsWindow) }
         }
+    }
+
+    private func updateLevel(for presentation: OverlayPresentation, panel: NSPanel) {
+        let isSettingsPreview = presentation == .settingsPreview
+        panel.isFloatingPanel = !isSettingsPreview
+        panel.level = isSettingsPreview ? .normal : .statusBar
+    }
+
+    /// The passive settings preview must not cover the controls that own it.
+    private func placeBehindSettings(_ settingsWindow: NSWindow?) {
+        guard let panel = panel,
+              let settingsWindow = settingsWindow,
+              settingsWindow.windowNumber > 0 else { return }
+        panel.order(.below, relativeTo: settingsWindow.windowNumber)
     }
 
     // MARK: - Window Creation and Configuration
     
     private func createOverlayPanel() -> NSPanel {
-        let panel = NSPanel(
+        let panel = OverlayPanel(
             contentRect: NSRect(x: 0, y: 0, width: OverlaySettingsStore.width, height: OverlaySettingsStore.height),
-            styleMask: [.titled, .fullSizeContentView, .resizable],
+            styleMask: [.borderless, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -85,17 +114,10 @@ final class OverlayManager: NSObject, ObservableObject {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
         panel.becomesKeyOnlyIfNeeded = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .transient]
         panel.minSize = NSSize(width: 200, height: 120)
-        
-        // Hide standard window buttons
-        panel.standardWindowButton(.closeButton)?.isHidden = true
-        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        panel.standardWindowButton(.zoomButton)?.isHidden = true
         
         // Set content view and delegate
         panel.contentView = hosting

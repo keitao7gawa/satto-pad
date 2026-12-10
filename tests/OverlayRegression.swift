@@ -32,8 +32,28 @@ private struct RegressionFailure: Error, CustomStringConvertible {
             (.keyDown, .peek), (.interruptHold, .hidden), (.keyUp, .hidden),
             (.editorOpened, .adjusting), (.interruptHold, .adjusting), (.editorClosed, .hidden)
         ])
+        try settingsOwnsPassivePreview()
+        try scenario("opening settings shows a passive preview until it closes", [
+            (.settingsOpened, .settingsPreview), (.settingsClosed, .hidden)
+        ])
+        try scenario("an open editor stays primary and settings returns after it closes", [
+            (.settingsOpened, .settingsPreview), (.editorOpened, .adjusting),
+            (.settingsClosed, .adjusting), (.editorClosed, .hidden)
+        ])
+        try scenario("settings takes ownership before the editor closes", [
+            (.editorOpened, .adjusting), (.settingsOpened, .adjusting),
+            (.editorClosed, .settingsPreview), (.settingsClosed, .hidden)
+        ])
+        try scenario("settings drops an armed hold and a fresh hold works afterwards", [
+            (.keyDown, .peek), (.settingsOpened, .settingsPreview), (.settingsClosed, .hidden),
+            (.keyUp, .hidden), (.keyDown, .peek), (.keyUp, .hidden)
+        ])
+        try scenario("minimizing settings ends ownership and deminiaturizing restores it", [
+            (.settingsOpened, .settingsPreview), (.settingsMiniaturized, .hidden),
+            (.settingsDeminiaturized, .settingsPreview)
+        ])
         try placement()
-        print("7/7 overlay behavior tests passed")
+        print("13/13 overlay behavior tests passed")
     }
 
     private static func scenario(_ name: String, _ steps: [(OverlayInteraction.Event, OverlayPresentation)]) throws {
@@ -46,6 +66,19 @@ private struct RegressionFailure: Error, CustomStringConvertible {
             }
         }
         print("PASS \(name)")
+    }
+
+    private static func settingsOwnsPassivePreview() throws {
+        var state = OverlayInteraction()
+        state.apply(.settingsOpened)
+        guard state.presentation == .settingsPreview else {
+            throw RegressionFailure(description: "settings owns a passive preview")
+        }
+        state.apply(.settingsClosed)
+        guard state.presentation == .hidden else {
+            throw RegressionFailure(description: "closing settings leaves a passive preview")
+        }
+        print("PASS settings owns a passive preview")
     }
 
     private static func placement() throws {

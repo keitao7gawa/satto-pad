@@ -12,7 +12,7 @@ import Combine
 import KeyboardShortcuts
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var settingsWindowController: NSWindowController?
@@ -103,16 +103,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func showSettings(_ sender: Any?) {
+        let controller = settingsWindowController ?? makeSettingsWindowController()
+        settingsWindowController = controller
+
+        // Settings takes ownership before the editor popover closes so the
+        // editorClosed callback cannot hide the passive preview it now owns.
+        updateOverlay(.settingsOpened)
+
+        NSApp.activate()
+        if let window = controller.window, window.isMiniaturized {
+            window.deminiaturize(sender)
+        }
+        controller.showWindow(sender)
+        controller.window?.makeKeyAndOrderFront(sender)
+
         if popover.isShown {
             popover.performClose(sender)
         }
-        updateOverlay(.interruptHold)
-
-        let controller = settingsWindowController ?? makeSettingsWindowController()
-        settingsWindowController = controller
-        NSApp.activate()
-        controller.showWindow(sender)
-        controller.window?.makeKeyAndOrderFront(sender)
     }
 
     private func makeSettingsWindowController() -> NSWindowController {
@@ -123,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         window.title = "SattoPad の設定"
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.center()
         window.setContentSize(NSSize(width: 420, height: 360))
         return NSWindowController(window: window)
@@ -130,7 +138,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func updateOverlay(_ event: OverlayInteraction.Event) {
         overlayInteraction.apply(event)
-        OverlayManager.shared.apply(overlayInteraction.presentation)
+        let presentation = overlayInteraction.presentation
+        let settingsWindow = presentation == .settingsPreview ? settingsWindowController?.window : nil
+        OverlayManager.shared.apply(presentation, below: settingsWindow)
+    }
+
+    private func isSettingsWindow(_ object: Any?) -> Bool {
+        guard let window = object as? NSWindow else { return false }
+        return window === settingsWindowController?.window
+    }
+
+    // MARK: - NSWindowDelegate (settings window lifecycle)
+
+    func windowWillClose(_ notification: Notification) {
+        guard isSettingsWindow(notification.object) else { return }
+        updateOverlay(.settingsClosed)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard isSettingsWindow(notification.object) else { return }
+        updateOverlay(.settingsMiniaturized)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard isSettingsWindow(notification.object) else { return }
+        updateOverlay(.settingsDeminiaturized)
     }
 
     private func observeSessionInterruptions() {
