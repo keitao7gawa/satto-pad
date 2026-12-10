@@ -20,6 +20,9 @@ private struct TestFailure: Error, CustomStringConvertible {
             ("watcher survives atomic replacement and recent self-writes", watchAfterReplacement),
             ("missing default may initialize once but never recreate on restart", initialDefault),
             ("changed symlink does not redirect an existing draft", retargetedSymlink),
+            ("unavailable current memo recovers itself after a failed switch", recoverCurrentMemo),
+            ("recovering the failed switch never changes the current memo", recoverSwitchTarget),
+            ("reselecting during recovery dismisses only the failed switch", dismissSwitchRecovery),
         ]
         var failures = 0
         for (index, entry) in cases.enumerated() {
@@ -85,6 +88,97 @@ private struct TestFailure: Error, CustomStringConvertible {
         }
         try check(try get(url) == "external", "external replacement was overwritten")
         try check(store.text == "draft" && store.hasPendingChanges, "draft not retained")
+        try check(store.saveBlock == .conflict, "external replacement lost its conflict classification")
+        try check(!(await flush(store)), "retry bypassed the conflict")
+        try check(try get(url) == "external", "retry overwrote the external replacement")
+        try check(store.text == "draft", "retry discarded the draft")
+        store.reloadFromDisk()
+        try await waitFor("confirmed discard and reload") {
+            store.phase == .ready && store.text == "external" && store.saveBlock == nil
+        }
+    }
+
+    @MainActor private static func recoveryFixture(_ root: URL) async throws
+        -> (MarkdownStore, MemoCatalog, MemoFileReference, MemoFileReference, URL, () -> Void) {
+        let suite = "sattopad.recovery-test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let clear = { defaults.removePersistentDomain(forName: suite) }
+        let a = root.appendingPathComponent("current.md")
+        let b = root.appendingPathComponent("other.md")
+        let repair = root.appendingPathComponent("replacement.md")
+        try put("current draft on disk", a)
+        try Data([0xFF, 0xFE, 0xF1]).write(to: b)
+        try put("repair candidate", repair)
+        let current = MemoFileReference.make(for: a, bookmarkData: nil)
+        let other = MemoFileReference.make(for: b, bookmarkData: nil)
+        let entries = [CatalogEntry(file: current), CatalogEntry(file: other)]
+        let fixture = CatalogState(version: 2, entries: entries, defaultID: current.id, selectedID: current.id)
+        defaults.set(try JSONEncoder().encode(fixture), forKey: MemoCatalog.key)
+        let catalog = MemoCatalog(defaults: defaults, defaultURL: a)
+        let store = MarkdownStore(defaults: defaults, defaultURL: a)
+        do {
+            store.loadOnLaunch(catalog: catalog)
+            try await waitFor("current loaded") { store.phase == .ready && store.text == "current draft on disk" }
+            store.selectMemo(other.id, in: catalog)
+            try await waitFor("failed switch") { store.selectionFailure?.id == other.id }
+            try check(catalog.selected == current, "failed switch changed the current entry")
+            return (store, catalog, current, other, repair, clear)
+        } catch {
+            clear()
+            throw error
+        }
+    }
+
+    @MainActor private static func recoverCurrentMemo(_ root: URL) async throws {
+        let (store, catalog, current, other, repair, clear) = try await recoveryFixture(root)
+        defer { clear() }
+        let otherBytes = try Data(contentsOf: other.url)
+        try FileManager.default.removeItem(at: current.url)
+        try await waitFor("current became unavailable") { store.phase == .unavailable }
+        try check(store.recoveryTarget(in: catalog) == .current(current.id), "repair targeted the previous failed switch")
+        store.recoverMemo(in: catalog) { repair }
+        try await waitFor("current repaired") {
+            catalog.selected?.id == current.id && catalog.selected?.path == repair.path && store.text == "repair candidate"
+        }
+        try check(catalog.state?.entries.first(where: { $0.id == other.id })?.file == other, "wrong catalog entry changed")
+        try check(try Data(contentsOf: other.url) == otherBytes, "wrong file was changed")
+        try check(try get(repair) == "repair candidate", "repair file was overwritten")
+        try check(!FileManager.default.fileExists(atPath: current.path), "missing original was recreated")
+    }
+
+    @MainActor private static func recoverSwitchTarget(_ root: URL) async throws {
+        let (store, catalog, current, other, repair, clear) = try await recoveryFixture(root)
+        defer { clear() }
+        let currentBytes = try Data(contentsOf: current.url)
+        let otherBytes = try Data(contentsOf: other.url)
+        try check(store.recoveryTarget(in: catalog) == .failedSwitch(other.id), "healthy current memo captured the failed-switch repair")
+        store.recoverMemo(in: catalog) { repair }
+        try await waitFor("failed switch repaired") {
+            catalog.selected?.id == other.id && catalog.selected?.path == repair.path && store.text == "repair candidate"
+        }
+        try check(catalog.state?.entries.first(where: { $0.id == current.id })?.file == current, "current catalog entry changed")
+        try check(try Data(contentsOf: current.url) == currentBytes, "current file was changed")
+        try check(try Data(contentsOf: other.url) == otherBytes, "old failed-switch file was overwritten")
+        try check(try get(repair) == "repair candidate", "repair file was overwritten")
+    }
+
+    @MainActor private static func dismissSwitchRecovery(_ root: URL) async throws {
+        let (store, catalog, current, other, repair, clear) = try await recoveryFixture(root)
+        defer { clear() }
+        store.setTextAndScheduleAutosave("unflushed draft")
+        store.recoverMemo(in: catalog) {
+            store.selectMemo(current.id, in: catalog)
+            return repair
+        }
+        try check(store.recoveryTarget(in: catalog) == nil && store.selectionFailure == nil, "stale switch error remained")
+        try check(store.text == "unflushed draft" && store.hasPendingChanges, "reselecting the active memo discarded the draft")
+        try check(catalog.selected == current, "stale picker changed the selection")
+        try check(catalog.state?.entries.first(where: { $0.id == other.id })?.file == other, "stale picker rewrote the failed entry")
+        try put("external edit", current.url)
+        try await waitFor("conflict after reselect") { store.saveBlock == .conflict }
+        store.selectMemo(current.id, in: catalog)
+        try check(store.saveBlock == .conflict && store.text == "unflushed draft", "reselect cleared the active conflict")
+        try check(try get(current.url) == "external edit", "external bytes were changed")
     }
 
     @MainActor private static func externalDeletion(_ root: URL) async throws {

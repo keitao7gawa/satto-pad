@@ -11,14 +11,41 @@ final class MarkdownStore: ObservableObject {
         case loading, ready, unavailable
     }
 
+    /// A confirmed external change is recoverable only by copying the draft or explicitly
+    /// discarding it. Other write failures may be retried without weakening that protection.
+    enum SaveBlock: Equatable {
+        case conflict
+        case retryable
+    }
+
+    enum RecoveryTarget: Equatable {
+        case current(UUID)
+        case failedSwitch(UUID)
+
+        var id: UUID {
+            switch self {
+            case .current(let id), .failedSwitch(let id): return id
+            }
+        }
+    }
+
+    struct SelectionFailure: Equatable {
+        let id: UUID
+        let message: String
+    }
+
     @Published private(set) var text = ""
     @Published private(set) var phase = Phase.loading
     @Published private(set) var fileName = ""
     @Published private(set) var editorGeneration: UInt64 = 0
     @Published private(set) var isSaving = false
-    @Published private(set) var saveIsBlocked = false
+    @Published private(set) var saveBlock: SaveBlock?
+    @Published private(set) var selectionFailure: SelectionFailure?
     @Published var lastErrorMessage: String?
     @Published var lastWarningMessage: String?
+
+    var saveIsBlocked: Bool { saveBlock != nil }
+    var unavailableSelectionID: UUID? { selectionFailure?.id }
 
     private struct Document {
         let reference: MemoFileReference
@@ -49,7 +76,6 @@ final class MarkdownStore: ObservableObject {
     private var flushWaiters: [(Bool) -> Void] = []
     private var reloadAfterWrite = false
     private var selectionIntent: UInt64 = 0
-    @Published private(set) var unavailableSelectionID: UUID?
 
     init(defaults: UserDefaults = .standard, defaultURL: URL? = nil) {
         self.defaults = defaults
@@ -98,12 +124,12 @@ final class MarkdownStore: ObservableObject {
         guard phase == .ready, !reloadAfterWrite, generation == nil || generation == editorGeneration else { return }
         guard text != newText else { return }
         text = newText
-        if saveIsBlocked, !hasPendingChanges, let document, let target = document.target {
-            saveIsBlocked = false
+        if saveBlock != nil, !hasPendingChanges, let document, let target = document.target {
+            saveBlock = nil
             installMonitor(target, generation: document.generation)
             return
         }
-        if !isSaving, !saveIsBlocked { scheduleSave() }
+        if !isSaving, saveBlock == nil { scheduleSave() }
     }
 
     func saveNow() { flush() }
@@ -160,7 +186,7 @@ final class MarkdownStore: ObservableObject {
             document?.savedText = request.text
             document?.canBootstrap = false
             markDefaultMaterialized(request.target)
-            saveIsBlocked = false
+            saveBlock = nil
             installMonitor(request.target, generation: request.generation)
             // The user may have typed again while the earlier immutable write was running.
             if hasPendingChanges && (nextSelection != nil || !flushWaiters.isEmpty) {
@@ -193,7 +219,8 @@ final class MarkdownStore: ObservableObject {
         phase = .loading
         fileName = reference.displayName
         text = ""
-        saveIsBlocked = false
+        saveBlock = nil
+        selectionFailure = nil
         lastErrorMessage = nil
         lastWarningMessage = nil
         let canBootstrap = reference.bookmarkData == nil &&
@@ -241,7 +268,7 @@ final class MarkdownStore: ObservableObject {
             document?.savedText = snapshot.text
             text = snapshot.text
             phase = .ready
-            saveIsBlocked = false
+            saveBlock = nil
             if case .file = snapshot, let target = document?.target {
                 document?.canBootstrap = false
                 markDefaultMaterialized(target)
@@ -278,10 +305,12 @@ final class MarkdownStore: ObservableObject {
 
     private func reportBlockedSave(_ error: Error) {
         cancelTimer()
-        if !saveIsBlocked {
-            lastErrorMessage = "「\(fileName)」の下書きを保持しました。保存せずに留まっています: \(error.localizedDescription)"
+        if let issue = error as? MemoFileIssue, case .changed = issue {
+            saveBlock = .conflict
+        } else if saveBlock != .conflict {
+            saveBlock = .retryable
         }
-        saveIsBlocked = true
+        lastErrorMessage = "「\(fileName)」の下書きを保持しました。保存せずに留まっています: \(error.localizedDescription)"
     }
 
     private func installMonitor(_ target: MemoTarget, generation: UInt64) {
@@ -342,23 +371,49 @@ final class MarkdownStore: ObservableObject {
         selectionIntent &+= 1
         guard let ref = catalog.state?.entries.first(where: { $0.id == id })?.file else { return }
         if document?.reference == ref, phase == .ready {
-            unavailableSelectionID = nil
+            // Choosing the already-active memo dismisses a stale failed switch without touching
+            // a live draft or an unrelated save block.
+            selectionFailure = nil
             nextSelection = nil
             return
         }
         openCandidate(ref, intent: selectionIntent, in: catalog, failedID: id) { try catalog.select(id) }
     }
 
-    func pickMemo(in catalog: MemoCatalog, replacing id: UUID? = nil) {
+    func recoveryTarget(in catalog: MemoCatalog) -> RecoveryTarget? {
+        if phase == .unavailable {
+            return catalog.selected.map { .current($0.id) }
+        }
+        guard phase == .ready, saveBlock == nil, let failure = selectionFailure else { return nil }
+        return .failedSwitch(failure.id)
+    }
+
+    func recoverMemo(in catalog: MemoCatalog, chooseFile: (() -> URL?)? = nil) {
+        guard let recovery = recoveryTarget(in: catalog) else { return }
+        pickMemo(in: catalog, recovery: recovery, chooseFile: chooseFile)
+    }
+
+    func pickMemo(in catalog: MemoCatalog) {
+        pickMemo(in: catalog, recovery: nil, chooseFile: nil)
+    }
+
+    private func pickMemo(in catalog: MemoCatalog, recovery: RecoveryTarget?, chooseFile: (() -> URL?)?) {
         guard catalog.state != nil else { return }
         selectionIntent &+= 1
         let intent = selectionIntent
-        let panel = NSOpenPanel()
-        panel.title = id == nil ? "メモを追加" : "メモのファイルを再指定"
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.plainText] + ["md", "markdown"].compactMap { UTType(filenameExtension: $0) }
-        guard panel.runModal() == .OK, let url = panel.url, intent == selectionIntent else { return }
-        addPickedFile(url, replacing: id, intent: intent, catalog: catalog)
+        let url: URL?
+        if let chooseFile {
+            url = chooseFile()
+        } else {
+            let panel = NSOpenPanel()
+            panel.title = recovery == nil ? "メモを追加" : "メモのファイルを再指定"
+            panel.canChooseDirectories = false
+            panel.allowedContentTypes = [.plainText] + ["md", "markdown"].compactMap { UTType(filenameExtension: $0) }
+            url = panel.runModal() == .OK ? panel.url : nil
+        }
+        guard let url, intent == selectionIntent else { return }
+        if let recovery, recoveryTarget(in: catalog) != recovery { return }
+        addPickedFile(url, recovery: recovery, intent: intent, catalog: catalog)
     }
 
     func createMemo(in catalog: MemoCatalog) {
@@ -377,7 +432,7 @@ final class MarkdownStore: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.selectionIntent == intent else { return }
                     switch result {
-                    case .success: self.addPickedFile(url, replacing: nil, intent: intent, catalog: catalog)
+                    case .success: self.addPickedFile(url, recovery: nil, intent: intent, catalog: catalog)
                     case .failure(let error): self.lastErrorMessage = "新しいメモを作成できません: \(error.localizedDescription)"
                     }
                 }
@@ -385,13 +440,13 @@ final class MarkdownStore: ObservableObject {
         }
     }
 
-    private func addPickedFile(_ url: URL, replacing id: UUID?, intent: UInt64, catalog: MemoCatalog) {
+    private func addPickedFile(_ url: URL, recovery: RecoveryTarget?, intent: UInt64, catalog: MemoCatalog) {
         do {
             let bookmark = try url.bookmarkData(options: .withSecurityScope,
                                                 includingResourceValuesForKeys: nil, relativeTo: nil)
             let ref = MemoFileReference.make(for: url, bookmarkData: bookmark)
-            openCandidate(ref, intent: intent, in: catalog, failedID: id) {
-                try catalog.addAndSelect(ref, replacing: id)
+            openCandidate(ref, intent: intent, in: catalog, failedID: recovery?.id, recovery: recovery) {
+                try catalog.addAndSelect(ref, replacing: recovery?.id)
             }
         } catch {
             lastErrorMessage = "このメモのアクセス権を保存できません。元のメモは変更していません。"
@@ -399,7 +454,7 @@ final class MarkdownStore: ObservableObject {
     }
 
     private func openCandidate(_ ref: MemoFileReference, intent: UInt64, in catalog: MemoCatalog,
-                               failedID: UUID?, commit: @escaping () throws -> Void) {
+                               failedID: UUID?, recovery: RecoveryTarget? = nil, commit: @escaping () throws -> Void) {
         // A probe before flushing could open an obsolete file after a slow save. Keep the old
         // editor live. If it changes during this read, flush and acquire a fresh snapshot.
         let disk = self.disk
@@ -417,13 +472,18 @@ final class MarkdownStore: ObservableObject {
                 }
                 DispatchQueue.main.async {
                     guard self.selectionIntent == intent, self.editorGeneration == activeGeneration else { return }
+                    if let recovery, self.recoveryTarget(in: catalog) != recovery { return }
                     switch read {
                     case .failure(let error):
-                        self.unavailableSelectionID = failedID
-                        self.lastErrorMessage = "「\(ref.displayName)」を開けません: \(error.localizedDescription)"
+                        let message = "「\(ref.displayName)」を開けません: \(error.localizedDescription)"
+                        if let failedID {
+                            self.selectionFailure = SelectionFailure(id: failedID, message: message)
+                        } else {
+                            self.lastErrorMessage = message
+                        }
                     case .success(let (target, snapshot)):
                         if self.hasPendingChanges || self.isSaving {
-                            self.openCandidate(ref, intent: intent, in: catalog, failedID: failedID, commit: commit)
+                            self.openCandidate(ref, intent: intent, in: catalog, failedID: failedID, recovery: recovery, commit: commit)
                             return
                         }
                         do {
@@ -432,7 +492,6 @@ final class MarkdownStore: ObservableObject {
                             let generation = self.beginSelection(selected)
                             self.document?.target = target
                             self.applySnapshot(snapshot)
-                            self.unavailableSelectionID = nil
                             self.installMonitor(target, generation: generation)
                         } catch {
                             self.lastErrorMessage = "メモ設定を変更できません。別の登録と重複していないか確認してください。"

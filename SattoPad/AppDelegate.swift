@@ -66,7 +66,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if !saved {
                     let alert = NSAlert()
                     alert.messageText = "未保存のメモがあります"
-                    alert.informativeText = "下書きを残すため終了しませんでした。メニューからメモを開き、保存を再試行するか下書きをコピーしてください。"
+                    if store.saveBlock == .conflict {
+                        alert.informativeText = "下書きと外部ファイルの変更を残すため終了しませんでした。メニューからメモを開き、先に下書きをコピーしてからファイルを再読み込みしてください。"
+                    } else {
+                        alert.informativeText = "下書きを残すため終了しませんでした。メニューからメモを開き、保存を再試行するか下書きをコピーしてください。"
+                    }
                     alert.runModal()
                 }
             }

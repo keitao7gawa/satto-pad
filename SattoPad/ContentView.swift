@@ -87,7 +87,11 @@ struct ContentView: View {
             Button("破棄して再読み込み", role: .destructive) { mdStore.reloadFromDisk() }
             Button("キャンセル", role: .cancel) { }
         } message: {
-            Text("保存されていない変更があります。破棄して再読み込みしますか？")
+            if mdStore.saveBlock == .conflict {
+                Text("外部の変更を読み込むと下書きは破棄されます。残す場合はキャンセルし、先に下書きをコピーしてください。")
+            } else {
+                Text("保存されていない変更があります。破棄して再読み込みしますか？")
+            }
         }
         .alert("警告", isPresented: $showWarningAlert) {
             Button("OK", role: .cancel) { }
@@ -118,10 +122,15 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 4) {
             statusLine
 
-            if mdStore.saveIsBlocked {
+            if let block = mdStore.saveBlock {
                 HStack {
-                    Button("保存を再試行") { mdStore.saveNow() }
-                    Button("下書きをコピー") { copyDraft() }
+                    if block == .conflict {
+                        Button("下書きをコピー") { copyDraft() }
+                        Button("ファイルから再読み込み…") { requestReload() }
+                    } else {
+                        Button("保存を再試行") { mdStore.saveNow() }
+                        Button("下書きをコピー") { copyDraft() }
+                    }
                 }
                 .font(.caption)
             }
@@ -157,9 +166,9 @@ struct ContentView: View {
 
                 Spacer(minLength: 0)
 
-                if let id = reselectID {
-                    Button("ファイルを再指定…") {
-                        mdStore.pickMemo(in: catalog, replacing: id)
+                if let recovery {
+                    Button(recoveryTitle(recovery)) {
+                        mdStore.recoverMemo(in: catalog)
                     }
                 }
             }
@@ -218,9 +227,15 @@ struct ContentView: View {
         return mdStore.fileName.isEmpty ? "メモ" : mdStore.fileName
     }
 
-    private var reselectID: UUID? {
-        mdStore.unavailableSelectionID
-            ?? (mdStore.phase == .unavailable ? catalog.selected?.id : nil)
+    private var recovery: MarkdownStore.RecoveryTarget? {
+        mdStore.recoveryTarget(in: catalog)
+    }
+
+    private func recoveryTitle(_ target: MarkdownStore.RecoveryTarget) -> LocalizedStringKey {
+        switch target {
+        case .current: "このメモを再指定…"
+        case .failedSwitch: "切替先を再指定…"
+        }
     }
 
     private var hasStatusContent: Bool {
@@ -228,13 +243,17 @@ struct ContentView: View {
             || mdStore.saveIsBlocked
             || mdStore.phase == .loading
             || mdStore.phase == .unavailable
-            || reselectID != nil
+            || recovery != nil
     }
 
     private var visibleErrors: [String] {
         var messages: [String] = []
         if let message = errorMessage, !message.isEmpty {
             messages.append(message)
+        }
+        if let failure = mdStore.selectionFailure, failure.id == recovery?.id,
+           !messages.contains(failure.message) {
+            messages.append(failure.message)
         }
         if let message = catalog.error, !message.isEmpty, !messages.contains(message) {
             messages.append(message)
