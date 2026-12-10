@@ -7,127 +7,81 @@
 
 import SwiftUI
 import AppKit
+import Combine
+import KeyboardShortcuts
 
 struct ContentView: View {
     var closeEditor: () -> Void = {}
+    var openSettings: () -> Void = {}
     var aboutVisibilityChanged: (Bool) -> Void = { _ in }
-    var shortcutChanged: () -> Void = {}
 
     @FocusState private var isEditorFocused: Bool
-    @State private var overlayOpacity: Double = OverlaySettingsStore.opacity
-    @State private var overlayFontSize: Double = OverlaySettingsStore.fontSize
     @StateObject private var mdStore = MarkdownStore.shared
     @StateObject private var catalog = MemoCatalog.shared
     @State private var showConfirmReload: Bool = false
-    @State private var showErrorAlert: Bool = false
-    @State private var errorMessage: String = ""
+    @State private var errorMessage: String?
     @State private var showWarningAlert: Bool = false
     @State private var warningMessage: String = ""
+    @State private var shortcutHint: String?
 
     var body: some View {
         let generation = mdStore.editorGeneration
         VStack(alignment: .leading, spacing: 8) {
-            OverlayHeaderView(
-                overlayOpacity: $overlayOpacity,
-                overlayFontSize: $overlayFontSize,
-                addMemo: { mdStore.pickMemo(in: catalog) },
-                createMemo: { mdStore.createMemo(in: catalog) },
-                canManageMemos: catalog.state != nil,
-                reloadFromDisk: { requestReload() },
-                close: closeEditor,
-                aboutVisibilityChanged: aboutVisibilityChanged,
-                shortcutChanged: shortcutChanged
-            )
-            .padding(.horizontal, 8)
-            .padding(.top, 8)
+            header
 
-            HStack {
-                if let state = catalog.state, state.entries.count > 1 {
-                    Menu {
-                        ForEach(state.entries) { entry in
-                            Button {
-                                mdStore.selectMemo(entry.id, in: catalog)
-                            } label: {
-                                let sameTitle = state.entries.filter { $0.title == entry.title }.count > 1
-                                let title = sameTitle ? "\(entry.title) ・ \(entry.file.path)" : entry.title
-                                if entry.id == state.selectedID { Label(title, systemImage: "checkmark") }
-                                else { Text(title) }
-                            }
-                        }
-                    } label: {
-                        Text(catalog.selected?.displayName ?? "メモを切り替え").lineLimit(1)
-                    }
-                    .accessibilityLabel("メモを切り替え")
-                } else {
-                    Text(mdStore.fileName).lineLimit(1)
-                }
-                if let id = mdStore.unavailableSelectionID ?? (mdStore.phase == .unavailable ? catalog.selected?.id : nil) {
-                    Button("ファイルを再指定…") { mdStore.pickMemo(in: catalog, replacing: id) }
-                }
-                if let error = catalog.error { Text(error).lineLimit(3) }
-                Spacer()
-                if mdStore.isSaving {
-                    Text("保存中…")
-                } else if mdStore.saveIsBlocked {
-                    Button("保存を再試行") { mdStore.saveNow() }
-                    Button("下書きをコピー") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(mdStore.text, forType: .string)
-                    }
-                }
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
+            statusSection
 
             TextEditor(text: Binding(
                 get: { mdStore.text },
                 set: { mdStore.setTextAndScheduleAutosave($0, generation: generation) }
             ))
-                .id(generation)
-                .disabled(mdStore.phase != .ready)
-                .overlay {
-                    if mdStore.phase != .ready {
-                        Text(mdStore.previewText)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .padding(8)
-                    }
-                }
-                .font(.body)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(8)
-                .focused($isEditorFocused)
+            .id(generation)
+            .disabled(mdStore.phase != .ready)
+            .overlay(alignment: .topLeading) {
+                editorOverlay
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+            .font(.body)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(8)
+            .focused($isEditorFocused)
+            .accessibilityLabel("メモ本文")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { isEditorFocused = true }
+        .onAppear {
+            refreshShortcutHint()
+            consumeStoreMessages()
+            isEditorFocused = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .sattoPadEditorWillShow)) { _ in
+            refreshShortcutHint()
+            consumeStoreMessages()
+            isEditorFocused = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .sattoPadShortcutDidChange)) { _ in
+            refreshShortcutHint()
+        }
         .onChange(of: mdStore.lastErrorMessage) { _, newValue in
-            guard let msg = newValue, !msg.isEmpty else { return }
-            errorMessage = msg
-            showErrorAlert = true
+            guard let message = newValue, !message.isEmpty else { return }
+            errorMessage = message
             mdStore.lastErrorMessage = nil
         }
         .onChange(of: mdStore.lastWarningMessage) { _, newValue in
-            guard let msg = newValue, !msg.isEmpty else { return }
-            warningMessage = msg
+            guard let message = newValue, !message.isEmpty else { return }
+            warningMessage = message
             showWarningAlert = true
             mdStore.lastWarningMessage = nil
         }
-        .onChange(of: overlayOpacity) { _, newValue in
-            let clamped = max(0.05, min(1.0, newValue))
-            // Round to 2 decimals to stabilize float errors for 1% steps
-            let rounded = (clamped * 100).rounded() / 100
-            if abs(rounded - overlayOpacity) > 0.000_001 {
-                overlayOpacity = rounded
+        .onChange(of: mdStore.phase) { _, newValue in
+            if newValue == .loading || (newValue == .ready && !mdStore.saveIsBlocked) {
+                errorMessage = nil
             }
-            OverlaySettingsStore.opacity = rounded
         }
-        .onChange(of: overlayFontSize) { _, newValue in
-            let clamped = max(8.0, min(36.0, newValue))
-            if abs(clamped - overlayFontSize) > 0.000_001 {
-                overlayFontSize = clamped
+        .onChange(of: mdStore.saveIsBlocked) { _, newValue in
+            if !newValue && mdStore.phase == .ready {
+                errorMessage = nil
             }
-            OverlaySettingsStore.fontSize = clamped
         }
         .alert("未保存の変更", isPresented: $showConfirmReload) {
             Button("破棄して再読み込み", role: .destructive) { mdStore.reloadFromDisk() }
@@ -135,16 +89,178 @@ struct ContentView: View {
         } message: {
             Text("保存されていない変更があります。破棄して再読み込みしますか？")
         }
-        .alert("エラー", isPresented: $showErrorAlert) {
-            Button("OK", role: .cancel) { }
-        } message: {
-            Text(errorMessage)
-        }
         .alert("警告", isPresented: $showWarningAlert) {
             Button("OK", role: .cancel) { }
         } message: {
             Text(warningMessage)
         }
+    }
+
+    private var header: some View {
+        OverlayHeaderView(
+            memoName: selectedMemoName,
+            memoEntries: memoEntries,
+            selectedMemoID: catalog.state?.selectedID,
+            canManageMemos: catalog.state != nil,
+            selectMemo: { mdStore.selectMemo($0, in: catalog) },
+            addMemo: { mdStore.pickMemo(in: catalog) },
+            createMemo: { mdStore.createMemo(in: catalog) },
+            reloadFromDisk: { requestReload() },
+            openSettings: openSettings,
+            close: closeEditor,
+            aboutVisibilityChanged: aboutVisibilityChanged
+        )
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+    }
+
+    private var statusSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            statusLine
+
+            if mdStore.saveIsBlocked {
+                HStack {
+                    Button("保存を再試行") { mdStore.saveNow() }
+                    Button("下書きをコピー") { copyDraft() }
+                }
+                .font(.caption)
+            }
+
+            ForEach(visibleErrors, id: \.self) { message in
+                errorRow(message)
+            }
+        }
+        .padding(.horizontal, 8)
+    }
+
+    @ViewBuilder
+    private var statusLine: some View {
+        if hasStatusContent {
+            HStack(spacing: 6) {
+                if mdStore.isSaving {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("保存中…")
+                } else if mdStore.saveIsBlocked {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("保存できません。下書きは保持されています。")
+                } else if mdStore.phase == .loading {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("メモを読み込み中…")
+                } else if mdStore.phase == .unavailable {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .foregroundStyle(.red)
+                    Text("メモを開けません")
+                }
+
+                Spacer(minLength: 0)
+
+                if let id = reselectID {
+                    Button("ファイルを再指定…") {
+                        mdStore.pickMemo(in: catalog, replacing: id)
+                    }
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func errorRow(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+
+            Text(message)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 0)
+        }
+        .font(.caption)
+        .padding(6)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+    }
+
+    @ViewBuilder
+    private var editorOverlay: some View {
+        if mdStore.phase != .ready {
+            Text(mdStore.previewText)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.leading)
+        } else if mdStore.text.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("ここに入力…")
+                if let shortcutHint {
+                    Text("\(shortcutHint) を押している間だけプレビュー")
+                        .font(.caption)
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var memoEntries: [CatalogEntry] {
+        catalog.state?.entries ?? []
+    }
+
+    private var selectedMemoName: String {
+        if let entry = memoEntries.first(where: { $0.id == catalog.state?.selectedID }) {
+            return entry.title
+        }
+        return mdStore.fileName.isEmpty ? "メモ" : mdStore.fileName
+    }
+
+    private var reselectID: UUID? {
+        mdStore.unavailableSelectionID
+            ?? (mdStore.phase == .unavailable ? catalog.selected?.id : nil)
+    }
+
+    private var hasStatusContent: Bool {
+        mdStore.isSaving
+            || mdStore.saveIsBlocked
+            || mdStore.phase == .loading
+            || mdStore.phase == .unavailable
+            || reselectID != nil
+    }
+
+    private var visibleErrors: [String] {
+        var messages: [String] = []
+        if let message = errorMessage, !message.isEmpty {
+            messages.append(message)
+        }
+        if let message = catalog.error, !message.isEmpty, !messages.contains(message) {
+            messages.append(message)
+        }
+        return messages
+    }
+
+    private func refreshShortcutHint() {
+        shortcutHint = KeyboardShortcuts.getShortcut(for: .toggleSattoPad)?.description
+    }
+
+    private func consumeStoreMessages() {
+        if let message = mdStore.lastErrorMessage, !message.isEmpty {
+            errorMessage = message
+            mdStore.lastErrorMessage = nil
+        }
+        if let message = mdStore.lastWarningMessage, !message.isEmpty {
+            warningMessage = message
+            showWarningAlert = true
+            mdStore.lastWarningMessage = nil
+        }
+    }
+
+    private func copyDraft() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(mdStore.text, forType: .string)
     }
 
     private func requestReload() {
@@ -154,10 +270,7 @@ struct ContentView: View {
             mdStore.reloadFromDisk()
         }
     }
-
 }
-
-
 
 #Preview {
     ContentView()

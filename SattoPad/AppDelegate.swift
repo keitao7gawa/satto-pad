@@ -15,6 +15,7 @@ import KeyboardShortcuts
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
+    private var settingsWindowController: NSWindowController?
     private var cancellables = Set<AnyCancellable>()
     private var overlayInteraction = OverlayInteraction()
 
@@ -28,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.image?.isTemplate = true
             button.action = #selector(togglePopover(_:))
             button.target = self
+            button.setAccessibilityLabel("SattoPad を開く")
+            button.setAccessibilityHelp("メモ編集を開きます")
         }
 
         // Popover content
@@ -35,8 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentSize = NSSize(width: 420, height: 520)
         popover.contentViewController = NSHostingController(rootView: ContentView(
             closeEditor: { [weak self] in self?.closePopover(nil) },
-            aboutVisibilityChanged: { [weak self] open in self?.updateOverlay(open ? .aboutOpened : .aboutClosed) },
-            shortcutChanged: { [weak self] in self?.updateOverlay(.interruptHold) }
+            openSettings: { [weak self] in self?.showSettings(nil) },
+            aboutVisibilityChanged: { [weak self] open in self?.updateOverlay(open ? .aboutOpened : .aboutClosed) }
         ))
         popover.delegate = self
 
@@ -95,6 +98,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.performClose(sender)
     }
 
+    private func showSettings(_ sender: Any?) {
+        if popover.isShown {
+            popover.performClose(sender)
+        }
+        updateOverlay(.interruptHold)
+
+        let controller = settingsWindowController ?? makeSettingsWindowController()
+        settingsWindowController = controller
+        NSApp.activate()
+        controller.showWindow(sender)
+        controller.window?.makeKeyAndOrderFront(sender)
+    }
+
+    private func makeSettingsWindowController() -> NSWindowController {
+        let settingsView = SattoPadSettingsView { [weak self] in
+            self?.updateOverlay(.interruptHold)
+        }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: settingsView))
+        window.title = "SattoPad の設定"
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.setContentSize(NSSize(width: 420, height: 360))
+        return NSWindowController(window: window)
+    }
+
     private func updateOverlay(_ event: OverlayInteraction.Event) {
         overlayInteraction.apply(event)
         OverlayManager.shared.apply(overlayInteraction.presentation)
@@ -121,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: - NSPopoverDelegate
     func popoverWillShow(_ notification: Notification) {
         updateOverlay(.editorOpened)
+        NotificationCenter.default.post(name: .sattoPadEditorWillShow, object: nil)
     }
 
     func popoverWillClose(_ notification: Notification) {
