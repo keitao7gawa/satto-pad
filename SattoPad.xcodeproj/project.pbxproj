@@ -412,6 +412,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 1.1.0;
+				EXCLUDED_SOURCE_FILE_NAMES = (DesktopMemoSettingsView.swift, MemoAssignmentStore.swift);
 				PRODUCT_BUNDLE_IDENTIFIER = com.keitao7gawa.SattoPad;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -440,6 +441,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 1.1.0;
+				EXCLUDED_SOURCE_FILE_NAMES = (DesktopMemoSettingsView.swift, MemoAssignmentStore.swift);
 				PRODUCT_BUNDLE_IDENTIFIER = com.keitao7gawa.SattoPad;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;

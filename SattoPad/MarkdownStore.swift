@@ -48,6 +48,8 @@ final class MarkdownStore: ObservableObject {
     private var timerVersion: UInt64 = 0
     private var flushWaiters: [(Bool) -> Void] = []
     private var reloadAfterWrite = false
+    private var selectionIntent: UInt64 = 0
+    @Published private(set) var unavailableSelectionID: UUID?
 
     init(defaults: UserDefaults = .standard, defaultURL: URL? = nil) {
         self.defaults = defaults
@@ -72,8 +74,14 @@ final class MarkdownStore: ObservableObject {
         }
     }
 
-    func loadOnLaunch() {
-        activateMemoFile(MemoAssignmentStore.shared.memoFileForActiveDesktop())
+    func loadOnLaunch(catalog: MemoCatalog? = nil) {
+        let catalog = catalog ?? .shared
+        guard let ref = catalog.selected else {
+            phase = .unavailable
+            lastErrorMessage = catalog.error
+            return
+        }
+        activateMemoFile(ref)
     }
 
     func activateMemoFile(_ reference: MemoFileReference) {
@@ -124,6 +132,7 @@ final class MarkdownStore: ObservableObject {
     }
 
     func reloadFromDisk() {
+        selectionIntent &+= 1
         guard let document else { return }
         cancelTimer()
         nextSelection = nil
@@ -176,7 +185,8 @@ final class MarkdownStore: ObservableObject {
         for completion in callbacks { completion(success) }
     }
 
-    private func startSelection(_ reference: MemoFileReference) {
+    @discardableResult
+    private func beginSelection(_ reference: MemoFileReference) -> UInt64 {
         cancelTimer()
         editorGeneration &+= 1
         let generation = editorGeneration
@@ -190,7 +200,11 @@ final class MarkdownStore: ObservableObject {
             reference.url.standardizedFileURL == defaultURL.standardizedFileURL &&
             !defaults.bool(forKey: materializedKey)
         document = Document(reference: reference, generation: generation, canBootstrap: canBootstrap)
+        return generation
+    }
 
+    private func startSelection(_ reference: MemoFileReference) {
+        let generation = beginSelection(reference)
         let disk = self.disk
         ioQueue.async { [weak self] in
             disk.stopWatching()
@@ -322,76 +336,113 @@ final class MarkdownStore: ObservableObject {
         }
     }
 
-    // MARK: - Explicit file selection and creation
+    // MARK: - Explicit selection. The catalog changes only after a readable target and a safe flush.
 
-    func selectSaveLocation() {
-        afterSavingCurrentMemo { [weak self] in self?.chooseSaveLocation() }
-    }
-
-    private func chooseSaveLocation() {
-        let generation = editorGeneration
-        let desktop = MemoAssignmentStore.shared.activeDesktopID
-        let alert = NSAlert()
-        alert.messageText = "保存先を選択"
-        alert.informativeText = "既存のファイルを選択するか，新しいファイルを作成するかを選択してください．"
-        alert.addButton(withTitle: "既存ファイルを選択")
-        alert.addButton(withTitle: "新しいファイルを作成")
-        alert.addButton(withTitle: "キャンセル")
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            let panel = NSOpenPanel()
-            panel.title = "既存ファイルを選択"
-            panel.allowedContentTypes = [.plainText] + ["md", "markdown"].compactMap { UTType(filenameExtension: $0) }
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            guard editorGeneration == generation, MemoAssignmentStore.shared.activeDesktopID == desktop else {
-                lastWarningMessage = "メモが切り替わりました。保存先の変更をやり直してください。"
-                return
-            }
-            afterSavingCurrentMemo { [weak self] in self?.changeLocation(to: url) }
-        } else if response == .alertSecondButtonReturn {
-            let panel = NSSavePanel()
-            panel.title = "新しいメモを作成"
-            panel.nameFieldStringValue = "SattoPad.md"
-            panel.canCreateDirectories = true
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            guard editorGeneration == generation, MemoAssignmentStore.shared.activeDesktopID == desktop else {
-                lastWarningMessage = "メモが切り替わりました。保存先の変更をやり直してください。"
-                return
-            }
-            afterSavingCurrentMemo { [weak self] in self?.createMemo(at: url) }
+    func selectMemo(_ id: UUID, in catalog: MemoCatalog) {
+        selectionIntent &+= 1
+        guard let ref = catalog.state?.entries.first(where: { $0.id == id })?.file else { return }
+        if document?.reference == ref, phase == .ready {
+            unavailableSelectionID = nil
+            nextSelection = nil
+            return
         }
+        openCandidate(ref, intent: selectionIntent, in: catalog, failedID: id) { try catalog.select(id) }
     }
 
-    private func changeLocation(to url: URL) {
-        activateMemoFile(MemoAssignmentStore.shared.updateActiveMemoFileLocation(to: url))
+    func pickMemo(in catalog: MemoCatalog, replacing id: UUID? = nil) {
+        guard catalog.state != nil else { return }
+        selectionIntent &+= 1
+        let intent = selectionIntent
+        let panel = NSOpenPanel()
+        panel.title = id == nil ? "メモを追加" : "メモのファイルを再指定"
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.plainText] + ["md", "markdown"].compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let url = panel.url, intent == selectionIntent else { return }
+        addPickedFile(url, replacing: id, intent: intent, catalog: catalog)
     }
 
-    private func createMemo(at url: URL) {
-        let contents = Data(text.utf8)
-        let generation = editorGeneration
-        let origin = MemoAssignmentStore.shared.activeDesktopID
-        let disk = self.disk
-        ioQueue.async { [weak self] in
-            let result = Result { try disk.create(contents, at: url) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                switch result {
-                case .success:
-                    guard self.editorGeneration == generation, MemoAssignmentStore.shared.activeDesktopID == origin else {
-                        self.lastWarningMessage = "ファイルを作成しました。編集中のメモの保存先は変更していません。"
-                        return
+    func createMemo(in catalog: MemoCatalog) {
+        guard catalog.state != nil else { return }
+        selectionIntent &+= 1
+        let intent = selectionIntent
+        afterSavingCurrentMemo { [weak self] in
+            guard let self, self.selectionIntent == intent else { return }
+            let panel = NSSavePanel()
+            panel.title = "空のメモを作成"
+            panel.nameFieldStringValue = "SattoPad.md"
+            guard panel.runModal() == .OK, let url = panel.url, intent == self.selectionIntent else { return }
+            let disk = self.disk
+            self.ioQueue.async {
+                let result = Result { try disk.create(Data(), at: url) }
+                DispatchQueue.main.async {
+                    guard self.selectionIntent == intent else { return }
+                    switch result {
+                    case .success: self.addPickedFile(url, replacing: nil, intent: intent, catalog: catalog)
+                    case .failure(let error): self.lastErrorMessage = "新しいメモを作成できません: \(error.localizedDescription)"
                     }
-                    self.afterSavingCurrentMemo { [weak self] in
-                        guard let self, self.editorGeneration == generation,
-                              MemoAssignmentStore.shared.activeDesktopID == origin else { return }
-                        self.changeLocation(to: url)
-                    }
-                case .failure(let error):
-                    self.lastErrorMessage = "新しいメモを作成できません。既存のファイルは変更していません: \(error.localizedDescription)"
                 }
             }
         }
     }
+
+    private func addPickedFile(_ url: URL, replacing id: UUID?, intent: UInt64, catalog: MemoCatalog) {
+        do {
+            let bookmark = try url.bookmarkData(options: .withSecurityScope,
+                                                includingResourceValuesForKeys: nil, relativeTo: nil)
+            let ref = MemoFileReference.make(for: url, bookmarkData: bookmark)
+            openCandidate(ref, intent: intent, in: catalog, failedID: id) {
+                try catalog.addAndSelect(ref, replacing: id)
+            }
+        } catch {
+            lastErrorMessage = "このメモのアクセス権を保存できません。元のメモは変更していません。"
+        }
+    }
+
+    private func openCandidate(_ ref: MemoFileReference, intent: UInt64, in catalog: MemoCatalog,
+                               failedID: UUID?, commit: @escaping () throws -> Void) {
+        // A probe before flushing could open an obsolete file after a slow save. Keep the old
+        // editor live. If it changes during this read, flush and acquire a fresh snapshot.
+        let disk = self.disk
+        afterSavingCurrentMemo { [weak self] in
+            guard let self, self.selectionIntent == intent else { return }
+            let activeGeneration = self.editorGeneration
+            let canBootstrap = ref.bookmarkData == nil && ref.url.standardizedFileURL == self.defaultURL.standardizedFileURL &&
+                !self.defaults.bool(forKey: self.materializedKey)
+            self.ioQueue.async {
+                let read = Result { () -> (MemoTarget, MemoSnapshot) in
+                    let target = try MemoTarget(ref)
+                    let snapshot = try disk.read(target)
+                    if case .missing = snapshot, !canBootstrap { throw MemoFileIssue.unsafeDestination }
+                    return (target, snapshot)
+                }
+                DispatchQueue.main.async {
+                    guard self.selectionIntent == intent, self.editorGeneration == activeGeneration else { return }
+                    switch read {
+                    case .failure(let error):
+                        self.unavailableSelectionID = failedID
+                        self.lastErrorMessage = "「\(ref.displayName)」を開けません: \(error.localizedDescription)"
+                    case .success(let (target, snapshot)):
+                        if self.hasPendingChanges || self.isSaving {
+                            self.openCandidate(ref, intent: intent, in: catalog, failedID: failedID, commit: commit)
+                            return
+                        }
+                        do {
+                            try commit()
+                            guard let selected = catalog.selected else { return }
+                            let generation = self.beginSelection(selected)
+                            self.document?.target = target
+                            self.applySnapshot(snapshot)
+                            self.unavailableSelectionID = nil
+                            self.installMonitor(target, generation: generation)
+                        } catch {
+                            self.lastErrorMessage = "メモ設定を変更できません。別の登録と重複していないか確認してください。"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }
 
 private enum MemoFileIssue: LocalizedError {
@@ -408,7 +459,7 @@ private enum MemoFileIssue: LocalizedError {
     }
 }
 
-private struct MemoTarget {
+struct MemoTarget {
     let fileURL: URL
     let scopeURL: URL
 

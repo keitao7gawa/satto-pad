@@ -17,9 +17,10 @@ struct OverlayHeaderView: View {
     @Binding var overlayFontSize: Double
     @State private var showAboutSheet: Bool = false
 
-    var saveLocation: () -> Void
+    var addMemo: () -> Void
+    var createMemo: () -> Void
+    var canManageMemos: Bool
     var reloadFromDisk: () -> Void
-    var desktopMemoSettings: () -> Void
     var close: () -> Void
 
     var body: some View {
@@ -60,9 +61,8 @@ struct OverlayHeaderView: View {
             // Trailing pair: … + ×
             HStack(spacing: HeaderLayoutConstants.trailingPairSpacing) {
                 Menu {
-                    Button("デスクトップ別メモ設定…", action: desktopMemoSettings)
-                    Divider()
-                    Button("保存先を選択…", action: saveLocation)
+                    Button("既存のメモを追加…", action: addMemo).disabled(!canManageMemos)
+                    Button("空のメモを作成…", action: createMemo).disabled(!canManageMemos)
                     Button("ファイルから再読み込み", action: reloadFromDisk)
                     Divider()
                     Button("About SattoPad", action: { showAboutSheet = true })

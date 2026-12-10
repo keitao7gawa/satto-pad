@@ -40,17 +40,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = NSHostingController(rootView: ContentView())
         popover.delegate = self
 
-        // Preload markdown so overlay-only usage shows latest notes
-        MemoAssignmentStore.shared.startTrackingSpaces()
+        // Preload the explicitly selected memo before the first preview.
         observeMemoPreview()
         MarkdownStore.shared.loadOnLaunch()
-        observeDesktopAssignmentChanges()
 
         // Register global hotkey (KeyboardShortcuts preferred)
         #if canImport(KeyboardShortcuts)
         KeyboardShortcutsDefaults.ensureDefaultIfNeeded()
         KeyboardShortcuts.onKeyDown(for: .toggleSattoPad) {
-            self.syncMarkdownStoreWithActiveDesktop()
             OverlayManager.shared.show()
         }
         KeyboardShortcuts.onKeyUp(for: .toggleSattoPad) {
@@ -94,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func showPopover(_ sender: Any?) {
         guard let button = statusItem.button else { return }
-        syncMarkdownStoreWithActiveDesktop()
+
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         // Bring app forward enough to receive key events inside the popover
         NSApp.activate(ignoringOtherApps: true)
@@ -108,20 +105,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Ensure overlay is hidden when popover closes
         OverlayManager.shared.hide()
         OverlayManager.shared.setAdjustable(false)
-    }
-
-    private func observeDesktopAssignmentChanges() {
-        MemoAssignmentStore.shared.$activeDesktopID
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.syncMarkdownStoreWithActiveDesktop()
-            }
-            .store(in: &cancellables)
-    }
-
-    private func syncMarkdownStoreWithActiveDesktop() {
-        let memoFile = MemoAssignmentStore.shared.memoFileForActiveDesktop()
-        MarkdownStore.shared.activateMemoFile(memoFile)
     }
 
     private func observeMemoPreview() {

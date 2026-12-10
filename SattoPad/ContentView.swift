@@ -20,14 +20,13 @@ struct ContentView: View {
     @State private var overlayFontSize: Double = OverlaySettingsStore.fontSize
     @Environment(\.dismiss) private var dismiss
     @StateObject private var mdStore = MarkdownStore.shared
-    @StateObject private var assignmentStore = MemoAssignmentStore.shared
+    @StateObject private var catalog = MemoCatalog.shared
     @State private var showConfirmReload: Bool = false
     @State private var showErrorAlert: Bool = false
     @State private var errorMessage: String = ""
     @State private var showWarningAlert: Bool = false
     @State private var warningMessage: String = ""
     @State private var showHotkeySheet: Bool = false
-    @State private var showDesktopMemoSettings: Bool = false
 
     var body: some View {
         let generation = mdStore.editorGeneration
@@ -35,16 +34,39 @@ struct ContentView: View {
             OverlayHeaderView(
                 overlayOpacity: $overlayOpacity,
                 overlayFontSize: $overlayFontSize,
-                saveLocation: { mdStore.selectSaveLocation() },
+                addMemo: { mdStore.pickMemo(in: catalog) },
+                createMemo: { mdStore.createMemo(in: catalog) },
+                canManageMemos: catalog.state != nil,
                 reloadFromDisk: { requestReload() },
-                desktopMemoSettings: { showDesktopMemoSettings = true },
                 close: { closePopover() }
             )
             .padding(.horizontal, 8)
             .padding(.top, 8)
 
             HStack {
-                Text(mdStore.fileName).lineLimit(1)
+                if let state = catalog.state, state.entries.count > 1 {
+                    Menu {
+                        ForEach(state.entries) { entry in
+                            Button {
+                                mdStore.selectMemo(entry.id, in: catalog)
+                            } label: {
+                                let sameTitle = state.entries.filter { $0.title == entry.title }.count > 1
+                                let title = sameTitle ? "\(entry.title) ・ \(entry.file.path)" : entry.title
+                                if entry.id == state.selectedID { Label(title, systemImage: "checkmark") }
+                                else { Text(title) }
+                            }
+                        }
+                    } label: {
+                        Text(catalog.selected?.displayName ?? "メモを切り替え").lineLimit(1)
+                    }
+                    .accessibilityLabel("メモを切り替え")
+                } else {
+                    Text(mdStore.fileName).lineLimit(1)
+                }
+                if let id = mdStore.unavailableSelectionID ?? (mdStore.phase == .unavailable ? catalog.selected?.id : nil) {
+                    Button("ファイルを再指定…") { mdStore.pickMemo(in: catalog, replacing: id) }
+                }
+                if let error = catalog.error { Text(error).lineLimit(3) }
                 Spacer()
                 if mdStore.isSaving {
                     Text("保存中…")
@@ -123,12 +145,6 @@ struct ContentView: View {
             showWarningAlert = true
             mdStore.lastWarningMessage = nil
         }
-        .onChange(of: assignmentStore.lastWarningMessage) { _, newValue in
-            guard let msg = newValue, !msg.isEmpty else { return }
-            warningMessage = msg
-            showWarningAlert = true
-            assignmentStore.lastWarningMessage = nil
-        }
         .onChange(of: overlayOpacity) { _, newValue in
             let clamped = max(0.05, min(1.0, newValue))
             // Round to 2 decimals to stabilize float errors for 1% steps
@@ -160,9 +176,6 @@ struct ContentView: View {
             Button("OK", role: .cancel) { }
         } message: {
             Text(warningMessage)
-        }
-        .sheet(isPresented: $showDesktopMemoSettings) {
-            DesktopMemoSettingsView()
         }
     }
 
