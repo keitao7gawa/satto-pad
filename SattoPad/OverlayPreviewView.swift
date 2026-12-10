@@ -10,6 +10,13 @@ import SwiftUI
 import Foundation
 import MarkdownUI
 
+enum OverlayPreviewLayout {
+    /// The drag handle and the AppKit hit region must stay in sync.
+    static let dragHeaderHeight: CGFloat = 32
+    static let contentHorizontalPadding: CGFloat = 16
+    static let contentVerticalPadding: CGFloat = 12
+}
+
 struct OverlayPreviewView: View {
     let text: String
     let adjustable: Bool
@@ -23,47 +30,59 @@ struct OverlayPreviewView: View {
                 .opacity(overlayOpacity)
                 .shadow(radius: 8)
 
-            ScrollView {
-                let visibleText = removingOverlayHiddenSections(from: text)
-                let trimmedVisible = visibleText.trimmingCharacters(in: .whitespacesAndNewlines)
+            VStack(spacing: 0) {
+                if adjustable {
+                    dragHeader
+                }
 
-                if trimmedVisible.isEmpty {
-                    Text("No content")
-                        .foregroundStyle(.secondary)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Markdown(processedMarkdown(visibleText))
-                            .markdownTheme(.sattoPad(baseSize: baseFontSize))
-                            .markdownSoftBreakMode(.lineBreak)
-                            .padding(12)
+                ScrollView {
+                    let visibleText = removingOverlayHiddenSections(from: text)
+                    let trimmedVisible = visibleText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    if trimmedVisible.isEmpty {
+                        Text("内容がありません")
+                            .font(.system(size: CGFloat(baseFontSize)))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, OverlayPreviewLayout.contentHorizontalPadding)
+                            .padding(.vertical, OverlayPreviewLayout.contentVerticalPadding)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: false)
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Markdown(processedMarkdown(visibleText))
+                                .markdownTheme(.sattoPad(baseSize: baseFontSize))
+                                .markdownSoftBreakMode(.lineBreak)
+                                .padding(.horizontal, OverlayPreviewLayout.contentHorizontalPadding)
+                                .padding(.vertical, OverlayPreviewLayout.contentVerticalPadding)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: false)
+                        }
                     }
                 }
-            }
-            .scrollIndicators(.visible)
-            .scrollDisabled(!adjustable)
-            .padding(.top, 0)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if adjustable {
-                VStack {
-                    HStack(spacing: 6) {
-                        Image(systemName: "move.3d")
-                        Text("Drag to move")
-                            .font(.caption2)
-                    }
-                    .padding(6)
-                    .background(.thinMaterial, in: Capsule())
-                    .padding(8)
-                    Spacer()
-                }
+                .scrollIndicators(adjustable ? .visible : .hidden)
+                .scrollDisabled(!adjustable)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .contentShape(Rectangle())
         .clipped()
+    }
+
+    private var dragHeader: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "move.3d")
+                .imageScale(.small)
+            Text("ドラッグで移動")
+                .font(.caption2)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: OverlayPreviewLayout.dragHeaderHeight)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+        .contentShape(Rectangle())
     }
 }
 

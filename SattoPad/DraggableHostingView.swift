@@ -11,7 +11,7 @@ import SwiftUI
 
 final class DraggableHostingView<Content: View>: NSHostingView<Content> {
     var isDraggable: Bool = false
-    private let draggableHeaderHeight: CGFloat = 56
+    private let draggableHeaderHeight = OverlayPreviewLayout.dragHeaderHeight
     private let scrollbarWidth: CGFloat = 15
 
     override var mouseDownCanMoveWindow: Bool { 
