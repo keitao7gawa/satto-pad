@@ -34,30 +34,35 @@ private enum Failure: Error { case assertion(String) }
         let a = root.appendingPathComponent("default.md"), b = root.appendingPathComponent("same.md")
         let c = root.appendingPathComponent("sub/same.md"), missing = root.appendingPathComponent("absent.md")
         let link = root.appendingPathComponent("symlink.md"), hard = root.appendingPathComponent("hardlink.md")
+        let hardSource = root.appendingPathComponent("hard-source.md")
         try FileManager.default.createDirectory(at: c.deletingLastPathComponent(), withIntermediateDirectories: true)
-        for url in [a,b,c] { try Data(url.lastPathComponent.utf8).write(to: url) }
+        for url in [a,b,c,hardSource] { try Data(url.lastPathComponent.utf8).write(to: url) }
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: a)
-        try FileManager.default.linkItem(at: a, to: hard)
+        // Keep the hardlink pair on its own inode so the bookmark for `a` cannot resolve to it.
+        try FileManager.default.linkItem(at: hardSource, to: hard)
         let file = { (u: URL) in MemoFileReference.make(for: u, bookmarkData: nil) }
         let first = file(a), second = file(b), third = file(c), gone1 = file(missing), gone2 = file(missing)
         let token = try a.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
         var viaBookmark = file(b); viaBookmark.bookmarkData = token  // recorded path B, bookmark actually resolves A
         var badBookmark = file(a); badBookmark.bookmarkData = Data([0x13, 0x37])
-        let hardRef = file(hard)
+        let hardSourceRef = file(hardSource), hardRef = file(hard)
         let old = OldCatalog(defaultMemoFile:first, desktops:[
             OldSpace(name:"Default alias", memoFile:nil), OldSpace(name:"Symlink", memoFile:file(link)),
             OldSpace(name:"Bookmark",memoFile:viaBookmark), OldSpace(name:"Same name 1",memoFile:second),
             OldSpace(name:"Same name 2",memoFile:third), OldSpace(name:"Unavailable 1",memoFile:gone1),
             OldSpace(name:"Unavailable 2",memoFile:gone2), OldSpace(name:"Invalid bookmark",memoFile:badBookmark),
-            OldSpace(name:"Hardlink",memoFile:hardRef)],activeDesktopID:nil)
+            OldSpace(name:"Hardlink",memoFile:hardRef), OldSpace(name:"Hard source",memoFile:hardSourceRef)],
+            activeDesktopID:nil)
         let blob = try JSONEncoder().encode(old)
         prefs.set(blob, forKey:key); prefs.set(b.path,forKey:pathKey); prefs.set(token,forKey:bookKey)
         let cat = MemoCatalog(defaults:prefs,defaultURL:a)
         try check(cat.error == nil && cat.selected?.id == first.id,"default not retained")
-        try check(cat.state?.entries.count == 7,"verified identity / distinct hardlink / missing or bad bookmark")
+        try check(cat.state?.entries.count == 8,"verified identity / distinct hardlink source and link / missing or bad bookmark")
         try check(cat.selected?.bookmarkData == token,"valid bookmark from duplicate lost")
         try check(cat.state?.entries.first?.aliases == ["Default alias","Symlink","Bookmark"],"Space labels lost")
-        try check(cat.state?.entries.contains(where: {$0.id == hardRef.id}) == true,"hardlink merged")
+        let hardEntries = cat.state?.entries.filter { [hardSourceRef.id, hardRef.id].contains($0.id) } ?? []
+        try check(hardEntries.count == 2 && Set(hardEntries.map(\.file.path)) == Set([hardSource.path, hard.path]),
+                  "hardlink source and link merged or lost their paths")
         try check(Set(cat.state!.entries.map(\.id)).isSuperset(of:[second.id,third.id,gone1.id,gone2.id,badBookmark.id]),
                   "lost same-name or unavailable reference")
         let canonicalV2 = prefs.data(forKey:MemoCatalog.key)

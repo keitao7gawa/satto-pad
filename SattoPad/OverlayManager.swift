@@ -26,7 +26,6 @@ final class OverlayManager: NSObject, ObservableObject {
     private var presentation = OverlayPresentation.hidden
     private var isAdjustable: Bool { presentation == .adjusting }
     private var memoText = ""
-    private var dragStartOrigin: CGPoint?
     private override init() {}
 
     func update(text: String) {
@@ -38,7 +37,6 @@ final class OverlayManager: NSObject, ObservableObject {
         guard next != presentation else { return }
         presentation = next
         if next == .hidden {
-            dragStartOrigin = nil
             panel?.orderOut(nil)
             return
         }
@@ -61,29 +59,6 @@ final class OverlayManager: NSObject, ObservableObject {
             self.hostingView = hosting
             panel.orderFrontRegardless()
         }
-    }
-
-    // MARK: - Dragging
-    func beginDrag() {
-        dragStartOrigin = panel?.frame.origin
-    }
-
-    func drag(to translation: CGSize) {
-        guard let start = dragStartOrigin, let panel else { return }
-        let newOrigin = CGPoint(x: start.x + translation.width, y: start.y - translation.height)
-        // Use non-animating immediate frame set to avoid jitter
-        NSAnimationContext.beginGrouping()
-        NSAnimationContext.current.allowsImplicitAnimation = false
-        panel.setFrameOrigin(newOrigin)
-        NSAnimationContext.endGrouping()
-    }
-
-    func endDrag(translation: CGSize) {
-        guard let start = dragStartOrigin, let panel else { dragStartOrigin = nil; return }
-        let finalOrigin = CGPoint(x: start.x + translation.width, y: start.y - translation.height)
-        panel.setFrameOrigin(finalOrigin)
-        savePosition(for: panel)
-        dragStartOrigin = nil
     }
 
     // MARK: - Window Creation and Configuration
