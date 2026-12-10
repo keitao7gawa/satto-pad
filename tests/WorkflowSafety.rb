@@ -10,10 +10,15 @@ end
 
 release = workflow("release")
 raise "release must only run on manual dispatch" unless events(release).keys == ["workflow_dispatch"]
-job = release.fetch("jobs").fetch("release")
+jobs = release.fetch("jobs")
+job = jobs.fetch("release")
 guard = job.fetch("if")
 raise "release needs main and explicit publish confirmation" unless guard == "github.ref == 'refs/heads/main' && inputs.confirm == 'PUBLISH'"
 raise "release must depend on verification" unless job.fetch("needs") == "verify"
+reusable = jobs.fetch("verify")
+unless reusable["uses"] == "./.github/workflows/verify.yml"
+  raise 'release verification must use ./.github/workflows/verify.yml from the same revision'
+end
 verify = workflow("verify")
 raise "verification lacks push, PR, local or release entrypoint" unless events(verify).keys.sort == %w[pull_request push workflow_call workflow_dispatch].sort
 raise "verification requires read-only permissions" unless verify.fetch("permissions") == {"contents" => "read"}
