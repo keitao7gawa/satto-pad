@@ -5,7 +5,7 @@
 ## 前提
 
 - 公開済みの最新タグは HTTPS で確認した v1.1.1（`5728930`）。
-- 採用候補 `431ceeab` に GEO01 の `a1bf303` を取り込み済み。物理 Escape とクリックアウトは利用者が実機確認済み。この振る舞いと既存の **Floating Note** ブランドは変更しません。
+- GEO01 の受入済み差分（指紋 `431ceeab`）を `a1bf303` に取り込み済み。物理 Escape とクリックアウトは利用者が実機確認済み。この振る舞いと既存の **Floating Note** ブランドは変更しません。
 - `1.1.2` は最終の読み取り専用再確認までの暫定版です。
 - 既存 tap cask は v1.1.0 を指したままで、この作業では触れていません。
 
@@ -35,22 +35,10 @@
 
 ## ローカルDMGの確認
 
-この編集では DMG を生成していません。Runner の承認済みチェックで次を記録します。
+OpenCode Go の Task Runner で、既存の回帰38件と macOS 15.5以上向け Universal Release ビルドが通過しました。DMG のチェックサム検証と読み取り専用マウントを行い、ルートの `SattoPad.app`、実行ファイルの両アーキテクチャ、Floating Note のアプリアイコンとメニューバー画像、バンドル内のファイル一覧を確認しました。開発用ファイルの混入は見つかりませんでした。
 
-- ビルド：`scripts/build-release.sh`（既定は `CODE_SIGNING_ALLOWED=NO`）
-- DMG：`scripts/create-dmg.sh build/release/SattoPad.app build/release/SattoPad.dmg`
-- SHA-256：`shasum -a 256 build/release/SattoPad.dmg`
-- ディスクイメージ検証：`hdiutil verify build/release/SattoPad.dmg`
-- 署名：未署名（`CODE_SIGNING_ALLOWED=NO`）。公証なし。
-- Gatekeeper：未検証。アプリを起動していないため、Gatekeeper の許可・起動状態は確認していません。署名・公証のない配布物は警告対象になり得ます。
-
-記録欄（この編集では DMG 未生成・未測定）：
-
-- ローカルDMG：この作業ツリーには `build/release/SattoPad.dmg` がありません。
-- SHA-256：未測定。`release-dmg` チェックで生成後に `shasum -a 256` の実測値を記録します。
-- マウントしたアプリの `CFBundleShortVersionString`：未測定。ビルド設定は `1.1.2`。Runner が成果物で確認します。
-- 実測値が入るまで、この欄を承認用の証拠として扱いません。
-- ローカル成果物は承認用です。承認後に CI が再ビルドするため、CI 成果物の SHA-256 はローカルと異なる場合があります。
+- 承認用 DMG の SHA-256 は同梱の `SHA256SUMS` に記録しています。公開後の Cask は、CI が実際にアップロードした DMG の SHA-256 を使います。
+- Developer ID 署名、公証、別の Mac での Gatekeeper 動作は未確認です。
 
 ## 提案する GitHub Release（ローカルのみ）
 
@@ -86,7 +74,7 @@ Satto Pad 1.1.2 は、メニューバーからすぐ呼び出せる Floating Not
 2. URL を `https://github.com/keitao7gawa/satto-pad/releases/download/v1.1.2/SattoPad.dmg`、version を `1.1.2` にする。
 3. SHA-256 は**アップロード済み成果物から算出した最終値**を記録する。ローカルDMGの値は使わず、再ビルドのため同一ともみなしません。
 4. 再ダウンロードした成果物の SHA-256 がリリース記録と一致することを確認し、cask の URL・version・sha256 を照合する。
-5. `name`、`desc`（Floating Note の表現を含む）、homepage、app 名は維持し、version / url / sha256 だけを更新する。
+5. `name`、`desc`、homepage、app 名は維持し、version と sha256 を更新する。既存の URL テンプレートには version が反映される。
 6. tap へのコミット・push・PR は公開承認後の別作業とする。
 
 記録欄：
@@ -100,4 +88,4 @@ Satto Pad 1.1.2 は、メニューバーからすぐ呼び出せる Floating Not
 1. HTTPS で最新公開タグが v1.1.1（`5728930`）のままか、`v1.1.2` が未作成かを読み取り専用で再確認する。
 2. Runner のチェック（WorkflowSafety、storage / catalog / overlay / shortcut、Universal Release ビルド）を通す。
 3. ローカルDMGは承認判断用とし、公開は明示承認後に `main` で `Release DMG` を `PUBLISH` で実行する。CI はタグ v1.1.2 と成果物を再生成する。
-4. 公開後にアップロード成果物の SHA-256 を確定し、tap を別作業で更新する。
+4. Homebrew 更新も承認された場合のみ、公開時に `sync_homebrew` を有効にする。既定は無効。公開後はアップロード成果物の SHA-256 と Cask の値を照合する。詳細は [Homebrew 同期手順](homebrew-auto-sync.md) を参照。
