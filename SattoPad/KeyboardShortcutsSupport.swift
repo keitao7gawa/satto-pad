@@ -10,14 +10,11 @@ import Foundation
 import KeyboardShortcuts
 
 extension KeyboardShortcuts.Name {
-    static let toggleSattoPad = Self("toggleSattoPad")
-}
+    // The library distinguishes an absent default from the explicit disabled value.
+    static let toggleSattoPad = sattoPreview(default: .init(.t, modifiers: [.command, .shift]))
 
-struct KeyboardShortcutsDefaults {
-    static func ensureDefaultIfNeeded() {
-        if KeyboardShortcuts.getShortcut(for: .toggleSattoPad) == nil {
-            KeyboardShortcuts.setShortcut(.init(.t, modifiers: [.command, .shift]), for: .toggleSattoPad)
-        }
+    static func sattoPreview(default shortcut: KeyboardShortcuts.Shortcut) -> Self {
+        Self("toggleSattoPad", default: shortcut)
     }
 }
 #endif

@@ -1,41 +1,25 @@
 # Overlay Architecture
 
-## Purpose
-Deliver a press-and-hold preview that appears near-instantly, shows the current note, and vanishes the moment the shortcut is released. The overlay is read-only; editing happens inside the popover.
+## Presentation ownership
 
-## Window Model
-- Use a borderless `NSPanel` (or `NSWindow`) with `level = .floating`, `isOpaque = false`, and a clear background.
-- Manage the window inside `OverlayManager`, reusing the same instance instead of recreating it each time.
-- ドラッグ移動はヘッダー領域に限定し、本文は常にスクロール可能。スクロールバーは必要時に即表示されるよう `ScrollView` を常時インジケータ表示に設定。
+The macOS app delegate sends events to `OverlayInteraction`. Only the output of that reducer drives the reusable AppKit preview panel.
 
-## Position Persistence
-- Default anchor: top-left of the main screen.
-- Persist `screenId` (from `CGDirectDisplayID`) and normalised coordinates (0–1 range) via `OverlaySettingsStore` keys such as `sattoPad.overlay.positionX`.
-- On screen changes, clamp the overlay to safe margins inside the visible frame.
+| Mode | Entry | Exit |
+| --- | --- | --- |
+| Hidden | Launch, release outside the editor, close the editor, or open its About sheet | Hold the shortcut or open the editor |
+| Peek | Key down outside the editor | Key up, shortcut change, session interruption, or editor opening |
+| Adjusting | Editor popover opens; About dismisses back to the editor | Editor closes or presents About |
 
-## Rendering Pipeline
-- `OverlayPreviewView` consumes the latest markdown text and renders it via MarkdownUI with the custom `Theme.sattoPad` defined in `OverlayTypography`.
-- MarkdownUI に渡す前に、単一改行を `  \n` に変換し、通常リストとチェックボックスリストの境界に空行を挿入する前処理を実施。
-- `<!--@hide-->` と `<!--@show-->` で囲まれた領域はオーバーレイ表示前に除去され、ポップアップでは編集内容が維持される。
-- Throttle updates (≈150ms) to avoid unnecessary re-layout while typing。
+The peek is read-only and click-through. Adjusting allows header dragging, scrolling, and resizing. Opening the editor takes ownership from an earlier hold; key events while editing never hide its preview or create a pending peek. After closing the editor, a fresh hold starts a new peek. The AppKit popover delegate handles both explicit and click-away closes and flushes the current memo through the storage layer. Escape in About closes only About; the enclosing editor stays open. There is no global escape monitor or scan of application windows.
 
-## Interaction Flow
-1. `KeyboardShortcuts.onKeyDown` → resolve the active desktop memo via `MemoAssignmentStore`, update `MarkdownStore`, then `OverlayManager.show()` orders the window front.
-2. `KeyboardShortcuts.onKeyUp` → `OverlayManager.hide()` calls `orderOut` without destroying the window.
-3. When the settings popover opens, enable adjustment mode so users can drag the overlay and store the new coordinates.
+Moving between Spaces, apps, or displays does not select a different memo. The renderer follows the editor store's loaded, loading, or unavailable state. The panel joins Spaces; that property is not an identifier for a Space and is not involved in memo selection.
 
-## Desktop Assignment Notes
-- The overlay still uses `.canJoinAllSpaces` so the preview can appear from whichever Space the user is in.
-- macOS does not provide a stable public API for enumerating Spaces or persisting their system identifiers. SattoPad uses transparent marker windows and `NSWorkspace.activeSpaceDidChangeNotification` to recognize registered desktops while the app is running.
-- After app relaunch, users may need to rebind a saved desktop row to the current Space from the desktop memo settings screen. File assignments remain persisted; only the runtime Space binding is session-scoped.
+## Position and rendering
 
-## Performance Targets
-- Show/hide latency <50ms.
-- Idle CPU usage <1%; memory footprint <100MB.
-- Rendering should avoid heavy animations; prefer static opacity transitions.
+- Position uses the saved display preference and normalized frame coordinates. Clamp to the screen's current usable `visibleFrame`; when the preferred display is unavailable, use an available one and retain the stored preference. Automatic repositioning does not persist position or size.
+- On a display configuration change, an already-visible panel stays on the screen with the largest visible intersection, when possible. If it is stranded outside all screens, it is placed on a surviving screen. A hidden preview stays hidden.
+- MarkdownUI renders the note with the app theme. Preview-only `<!--@hide-->` and `<!--@show-->` markers do not change the editable note.
 
-## Testing Checklist
-- Verify show/hide timing across Finder, Safari, Xcode, and Mission Control contexts.
-- Adjust the overlay position, restart the app, and confirm persistence.
-- Exercise multi-display setups to ensure correct screen tracking.
-- Test Markdown content variations (headings, lists, code) for legibility.
+## Verification
+
+Run `bash scripts/test-overlay.sh` from the checkout. It walks the state and geometry with no macOS window, real settings, or note access. Physical long-press behavior, actual monitor unplugging, and focus should also be checked in a disposable app identity with dummy data before distribution.

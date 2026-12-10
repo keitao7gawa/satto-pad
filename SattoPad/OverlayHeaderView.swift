@@ -22,6 +22,8 @@ struct OverlayHeaderView: View {
     var canManageMemos: Bool
     var reloadFromDisk: () -> Void
     var close: () -> Void
+    var aboutVisibilityChanged: (Bool) -> Void
+    var shortcutChanged: () -> Void
 
     var body: some View {
         HStack(spacing: HeaderLayoutConstants.headerSpacing) {
@@ -55,7 +57,8 @@ struct OverlayHeaderView: View {
 
             // Hotkey recorder (when available)
             #if canImport(KeyboardShortcuts)
-            KeyboardShortcuts.Recorder(for: .toggleSattoPad)
+            KeyboardShortcuts.Recorder(for: .toggleSattoPad, onChange: { _ in shortcutChanged() })
+                .accessibilityLabel("プレビューのショートカット")
             #endif
 
             // Trailing pair: … + ×
@@ -65,6 +68,17 @@ struct OverlayHeaderView: View {
                     Button("空のメモを作成…", action: createMemo).disabled(!canManageMemos)
                     Button("ファイルから再読み込み", action: reloadFromDisk)
                     Divider()
+                    #if canImport(KeyboardShortcuts)
+                    Button("ショートカットを無効にする") {
+                        KeyboardShortcuts.setShortcut(nil, for: .toggleSattoPad)
+                        shortcutChanged()
+                    }
+                    Button("既定のショートカットに戻す") {
+                        KeyboardShortcuts.reset(.toggleSattoPad)
+                        shortcutChanged()
+                    }
+                    Divider()
+                    #endif
                     Button("About SattoPad", action: { showAboutSheet = true })
                     Divider()
                     Button("終了する", action: { NSApplication.shared.terminate(nil) })
@@ -78,11 +92,14 @@ struct OverlayHeaderView: View {
 
                 Button(action: close) { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("メモ編集を閉じる")
             }
         }
         .sheet(isPresented: $showAboutSheet) {
             AboutView()
         }
+        .onChange(of: showAboutSheet) { _, open in aboutVisibilityChanged(open) }
     }
 
     private func stepFont(_ delta: Double) {

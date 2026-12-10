@@ -7,18 +7,15 @@
 
 import SwiftUI
 import AppKit
-// Shared UI components and constants
-import CoreGraphics
-#if canImport(KeyboardShortcuts)
-import KeyboardShortcuts
-#endif
 
 struct ContentView: View {
+    var closeEditor: () -> Void = {}
+    var aboutVisibilityChanged: (Bool) -> Void = { _ in }
+    var shortcutChanged: () -> Void = {}
+
     @FocusState private var isEditorFocused: Bool
-    @State private var escapeKeyMonitor: Any?
     @State private var overlayOpacity: Double = OverlaySettingsStore.opacity
     @State private var overlayFontSize: Double = OverlaySettingsStore.fontSize
-    @Environment(\.dismiss) private var dismiss
     @StateObject private var mdStore = MarkdownStore.shared
     @StateObject private var catalog = MemoCatalog.shared
     @State private var showConfirmReload: Bool = false
@@ -26,7 +23,6 @@ struct ContentView: View {
     @State private var errorMessage: String = ""
     @State private var showWarningAlert: Bool = false
     @State private var warningMessage: String = ""
-    @State private var showHotkeySheet: Bool = false
 
     var body: some View {
         let generation = mdStore.editorGeneration
@@ -38,7 +34,9 @@ struct ContentView: View {
                 createMemo: { mdStore.createMemo(in: catalog) },
                 canManageMemos: catalog.state != nil,
                 reloadFromDisk: { requestReload() },
-                close: { closePopover() }
+                close: closeEditor,
+                aboutVisibilityChanged: aboutVisibilityChanged,
+                shortcutChanged: shortcutChanged
             )
             .padding(.horizontal, 8)
             .padding(.top, 8)
@@ -100,39 +98,9 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(8)
                 .focused($isEditorFocused)
-                .onChange(of: isEditorFocused) { _, focused in
-                    // When the editor gets focus, ensure overlay is adjustable
-                    if focused {
-                        OverlayManager.shared.setAdjustable(true)
-                    }
-                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear {
-            isEditorFocused = true
-            // When the popover opens, show overlay and allow drag to reposition
-            OverlayManager.shared.setAdjustable(true)
-            OverlayManager.shared.show()
-            escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                // keyCode 53 == Escape
-                if event.keyCode == 53 {
-                    closePopover()
-                    return nil // consume the key event
-                }
-                return event
-            }
-        }
-        .onDisappear {
-            if let monitor = escapeKeyMonitor {
-                NSEvent.removeMonitor(monitor)
-                escapeKeyMonitor = nil
-            }
-            // Flush pending saves when view disappears
-            mdStore.saveNow()
-            // Hide overlay and disable adjustments when popover closes
-            OverlayManager.shared.hide()
-            OverlayManager.shared.setAdjustable(false)
-        }
+        .onAppear { isEditorFocused = true }
         .onChange(of: mdStore.lastErrorMessage) { _, newValue in
             guard let msg = newValue, !msg.isEmpty else { return }
             errorMessage = msg
@@ -179,16 +147,6 @@ struct ContentView: View {
         }
     }
 
-    private func closePopover() {
-        // Try SwiftUI dismissal first
-        dismiss()
-        // Fallback: close the key window (works for MenuBarExtra window/popover)
-        NSApp.keyWindow?.performClose(nil)
-        // Also ensure overlay is hidden when closing via ESC or button
-        OverlayManager.shared.hide()
-        OverlayManager.shared.setAdjustable(false)
-    }
-
     private func requestReload() {
         if mdStore.hasPendingChanges {
             showConfirmReload = true
@@ -197,9 +155,6 @@ struct ContentView: View {
         }
     }
 
-    private func stepFont(_ delta: Double) {
-        overlayFontSize = max(8.0, min(36.0, overlayFontSize + delta))
-    }
 }
 
 

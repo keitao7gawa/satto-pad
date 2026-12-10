@@ -10,6 +10,7 @@ import Foundation
 import AppKit
 import SwiftUI
 
+@MainActor
 final class OverlayManager: NSObject, ObservableObject {
     static let shared = OverlayManager()
 
@@ -22,8 +23,9 @@ final class OverlayManager: NSObject, ObservableObject {
     private let positionYKey = "sattoPad.overlay.positionY"
     private let screenIdKey = "sattoPad.overlay.screenId"
 
-    @Published var isAdjustable: Bool = false
-    @Published var memoText: String = ""
+    private var presentation = OverlayPresentation.hidden
+    private var isAdjustable: Bool { presentation == .adjusting }
+    private var memoText = ""
     private var dragStartOrigin: CGPoint?
     private override init() {}
 
@@ -32,56 +34,33 @@ final class OverlayManager: NSObject, ObservableObject {
         hostingView?.rootView = OverlayPreviewView(text: text, adjustable: isAdjustable)
     }
 
-    func show() {
-        guard panel == nil else {
-            panel?.orderFrontRegardless()
+    func apply(_ next: OverlayPresentation) {
+        guard next != presentation else { return }
+        presentation = next
+        if next == .hidden {
+            dragStartOrigin = nil
+            panel?.orderOut(nil)
             return
         }
-        
-        let panel = createOverlayPanel()
-        let hosting = createHostingView()
-        
-        configurePanel(panel, with: hosting)
-        positionPanelInitial(panel)
-        
-        self.panel = panel
-        self.hostingView = hosting
-        
-        panel.orderFrontRegardless()
-    }
 
-    func hide() {
-        panel?.orderOut(nil)
-    }
-
-    func setAdjustable(_ adjustable: Bool) {
-        isAdjustable = adjustable
-        updateAdjustmentMode()
-    }
-    
-    private func updateAdjustmentMode() {
-        guard let panel = panel else { return }
-        
-        // Update panel behavior
-        panel.ignoresMouseEvents = !isAdjustable
-        panel.isMovableByWindowBackground = isAdjustable
-        
-        // Update style mask for resizable behavior
-        var mask = panel.styleMask
-        if isAdjustable {
-            mask.insert(.resizable)
+        if let panel {
+            if let hosting = panel.contentView as? DraggableHostingView<OverlayPreviewView> {
+                configureAdjustableBehavior(panel, hosting: hosting)
+                hosting.rootView = OverlayPreviewView(text: memoText, adjustable: isAdjustable)
+            }
+            if !panel.isVisible {
+                positionPanelInitial(panel)
+                panel.orderFrontRegardless()
+            }
         } else {
-            mask.remove(.resizable)
+            let panel = createOverlayPanel()
+            let hosting = createHostingView()
+            configurePanel(panel, with: hosting)
+            positionPanelInitial(panel)
+            self.panel = panel
+            self.hostingView = hosting
+            panel.orderFrontRegardless()
         }
-        panel.styleMask = mask
-        
-        // Update hosting view
-        if let hosting = panel.contentView as? DraggableHostingView<OverlayPreviewView> {
-            hosting.isDraggable = isAdjustable
-        }
-        
-        // Update root view to reflect adjustable state
-        hostingView?.rootView = OverlayPreviewView(text: memoText, adjustable: isAdjustable)
     }
 
     // MARK: - Dragging
@@ -171,16 +150,34 @@ final class OverlayManager: NSObject, ObservableObject {
 
     private func positionPanelInitial(_ panel: NSPanel) {
         let (screen, normX, normY) = loadPosition()
-        let targetScreen = screen ?? NSScreen.main
-        let origin = convertNormalizedToScreenOrigin(normX: normX,
-                                                     normY: normY,
-                                                     size: CGSize(width: OverlaySettingsStore.width, height: OverlaySettingsStore.height),
-                                                     screen: targetScreen)
-        panel.setFrameOrigin(origin)
+        guard let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let size = CGSize(width: OverlaySettingsStore.width, height: OverlaySettingsStore.height)
+        let origin = convertNormalizedToScreenOrigin(normX: normX, normY: normY, size: size, screen: targetScreen)
+        let frame = OverlayPlacement.clamp(CGRect(origin: origin, size: size), to: targetScreen.visibleFrame)
+        panel.setFrame(frame, display: false)
+    }
+
+    func reconcileScreenPlacement() {
+        guard let panel, panel.isVisible, presentation != .hidden else { return }
+        // An unplugged display may leave the panel outside any available screen. Don't
+        // persist that automatic move, so the user's preferred screen is still remembered.
+        let frame = panel.frame
+        let screens = NSScreen.screens
+        if let screen = screens.max(by: { intersectionArea(frame, $0.visibleFrame) < intersectionArea(frame, $1.visibleFrame) }),
+           intersectionArea(frame, screen.visibleFrame) > 0 {
+            panel.setFrame(OverlayPlacement.clamp(frame, to: screen.visibleFrame), display: false)
+        } else {
+            positionPanelInitial(panel)
+        }
+    }
+
+    private func intersectionArea(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
+        let intersection = lhs.intersection(rhs)
+        return intersection.isNull ? 0 : intersection.width * intersection.height
     }
 
     func savePosition(for panel: NSPanel) {
-        guard let screen = panel.screen else { return }
+        guard panel === self.panel, isAdjustable, let screen = panel.screen else { return }
         let origin = panel.frame.origin
         let normalized = convertScreenOriginToNormalized(origin: origin, size: panel.frame.size, screen: screen)
         defaults.set(normalized.x, forKey: positionXKey)
@@ -189,15 +186,19 @@ final class OverlayManager: NSObject, ObservableObject {
     }
 
     private func loadPosition() -> (screen: NSScreen?, normX: CGFloat, normY: CGFloat) {
-        let normX = defaults.object(forKey: positionXKey) as? CGFloat ?? 0.02
-        let normY = defaults.object(forKey: positionYKey) as? CGFloat ?? 0.02
+        let normX = normalized(defaults.object(forKey: positionXKey) as? CGFloat)
+        let normY = normalized(defaults.object(forKey: positionYKey) as? CGFloat)
         let desiredId = defaults.object(forKey: screenIdKey) as? UInt32
         let screen = NSScreen.screens.first { $0.displayID == desiredId } ?? NSScreen.main
         return (screen, normX, normY)
     }
 
-    private func convertNormalizedToScreenOrigin(normX: CGFloat, normY: CGFloat, size: CGSize, screen: NSScreen?) -> CGPoint {
-        guard let screen else { return .zero }
+    private func normalized(_ value: CGFloat?) -> CGFloat {
+        guard let value, value.isFinite else { return 0.02 }
+        return min(max(value, 0), 1)
+    }
+
+    private func convertNormalizedToScreenOrigin(normX: CGFloat, normY: CGFloat, size: CGSize, screen: NSScreen) -> CGPoint {
         let frame = screen.frame
         let x = frame.minX + (frame.width * normX)
         let yFromTop = frame.height * normY
@@ -217,17 +218,10 @@ final class OverlayManager: NSObject, ObservableObject {
 // MARK: - NSWindowDelegate (persist overlay size when user resizes the panel)
 extension OverlayManager: NSWindowDelegate {
     func windowDidEndLiveResize(_ notification: Notification) {
-        guard let panel = notification.object as? NSPanel else { return }
+        guard let panel = notification.object as? NSPanel, panel === self.panel, isAdjustable else { return }
         persistOverlaySize(from: panel)
     }
 
-    func windowDidResize(_ notification: Notification) {
-        // Live update during resize for immediate visual feedback
-        // Size persistence is handled in windowDidEndLiveResize
-        guard let panel = notification.object as? NSPanel else { return }
-        updateOverlaySize(from: panel)
-    }
-    
     private func persistOverlaySize(from panel: NSPanel) {
         let newSize = panel.contentLayoutRect.size
         OverlaySettingsStore.width = newSize.width
@@ -236,11 +230,7 @@ extension OverlayManager: NSWindowDelegate {
         hostingView?.rootView = OverlayPreviewView(text: memoText, adjustable: isAdjustable)
     }
     
-    private func updateOverlaySize(from panel: NSPanel) {
-        let newSize = panel.contentLayoutRect.size
-        OverlaySettingsStore.width = newSize.width
-        OverlaySettingsStore.height = newSize.height
-    }
+
 }
 
 private extension NSScreen {

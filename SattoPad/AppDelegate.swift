@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyEventHandlerRef: EventHandlerRef?
     private var cancellables = Set<AnyCancellable>()
+    private var overlayInteraction = OverlayInteraction()
 
     private var statusButton: NSStatusBarButton? { statusItem?.button }
 
@@ -37,21 +38,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Popover content
         popover.behavior = .transient
         popover.contentSize = NSSize(width: 420, height: 520)
-        popover.contentViewController = NSHostingController(rootView: ContentView())
+        popover.contentViewController = NSHostingController(rootView: ContentView(
+            closeEditor: { [weak self] in self?.closePopover(nil) },
+            aboutVisibilityChanged: { [weak self] open in self?.updateOverlay(open ? .aboutOpened : .aboutClosed) },
+            shortcutChanged: { [weak self] in self?.updateOverlay(.interruptHold) }
+        ))
         popover.delegate = self
 
         // Preload the explicitly selected memo before the first preview.
         observeMemoPreview()
         MarkdownStore.shared.loadOnLaunch()
+        observeSessionInterruptions()
 
         // Register global hotkey (KeyboardShortcuts preferred)
         #if canImport(KeyboardShortcuts)
-        KeyboardShortcutsDefaults.ensureDefaultIfNeeded()
-        KeyboardShortcuts.onKeyDown(for: .toggleSattoPad) {
-            OverlayManager.shared.show()
+        KeyboardShortcuts.onKeyDown(for: .toggleSattoPad) { [weak self] in
+            self?.updateOverlay(.keyDown)
         }
-        KeyboardShortcuts.onKeyUp(for: .toggleSattoPad) {
-            OverlayManager.shared.hide()
+        KeyboardShortcuts.onKeyUp(for: .toggleSattoPad) { [weak self] in
+            self?.updateOverlay(.keyUp)
         }
         #else
         registerDefaultHotKey()
@@ -81,6 +86,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         #endif
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        OverlayManager.shared.reconcileScreenPlacement()
+    }
+
     @objc func togglePopover(_ sender: Any?) {
         if popover.isShown {
             closePopover(sender)
@@ -94,17 +103,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         // Bring app forward enough to receive key events inside the popover
-        NSApp.activate(ignoringOtherApps: true)
-        // Enable overlay adjustment while popover is visible
-        OverlayManager.shared.setAdjustable(true)
-        OverlayManager.shared.show()
+        NSApp.activate()
     }
 
     private func closePopover(_ sender: Any?) {
         popover.performClose(sender)
-        // Ensure overlay is hidden when popover closes
-        OverlayManager.shared.hide()
-        OverlayManager.shared.setAdjustable(false)
+    }
+
+    private func updateOverlay(_ event: OverlayInteraction.Event) {
+        overlayInteraction.apply(event)
+        OverlayManager.shared.apply(overlayInteraction.presentation)
+    }
+
+    private func observeSessionInterruptions() {
+        let center = NSWorkspace.shared.notificationCenter
+        center.publisher(for: NSWorkspace.willSleepNotification)
+            .merge(with: center.publisher(for: NSWorkspace.sessionDidResignActiveNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateOverlay(.interruptHold) }
+            .store(in: &cancellables)
     }
 
     private func observeMemoPreview() {
@@ -118,13 +135,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - NSPopoverDelegate
     func popoverWillShow(_ notification: Notification) {
-        OverlayManager.shared.setAdjustable(true)
-        OverlayManager.shared.show()
+        updateOverlay(.editorOpened)
     }
 
     func popoverWillClose(_ notification: Notification) {
-        OverlayManager.shared.hide()
-        OverlayManager.shared.setAdjustable(false)
+        updateOverlay(.editorClosed)
+        MarkdownStore.shared.saveNow()
     }
 }
 
