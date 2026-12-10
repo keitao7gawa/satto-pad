@@ -44,9 +44,14 @@ final class DraggableHostingView<Content: View>: NSHostingView<Content> {
             return super.mouseDown(with: event)
         }
 
-        window?.performDrag(with: event)
         if let panel = window as? NSPanel {
+            // Record the adjustment before AppKit starts the drag: a transient
+            // click-away can close the editor while the drag is still running.
+            OverlayManager.shared.beginUserMove(for: panel)
+            panel.performDrag(with: event)
             OverlayManager.shared.savePosition(for: panel)
+        } else {
+            window?.performDrag(with: event)
         }
     }
 

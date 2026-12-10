@@ -32,6 +32,20 @@ final class OverlayManager: NSObject, ObservableObject {
     private var presentation = OverlayPresentation.hidden
     private var isAdjustable: Bool { presentation == .adjusting }
     private var memoText = ""
+
+    // A move or resize can finish after the transient editor has already
+    // closed. Track the adjustment that started while the editor owned the
+    // panel, and bind it to that editor session so a delayed callback cannot
+    // write stale geometry over a later session.
+    private struct PendingAdjustment {
+        let session: Int
+        let screen: NSScreen?
+    }
+    private var pendingMove: PendingAdjustment?
+    private var pendingResize: PendingAdjustment?
+    private var editorSession = 0
+    private var isApplyingProgrammaticFrame = false
+
     private override init() {}
 
     func update(text: String) {
@@ -43,6 +57,24 @@ final class OverlayManager: NSObject, ObservableObject {
         guard next != presentation else {
             if next == .settingsPreview { placeBehindSettings(settingsWindow) }
             return
+        }
+        if presentation == .adjusting, next != .adjusting {
+            capturePendingAdjustments()
+        } else if presentation != .adjusting, next != .adjusting {
+            // Once the editor has relinquished ownership, a tracked adjustment
+            // has been captured. A later peek/settings placement must not be
+            // mistaken for its completion.
+            pendingMove = nil
+            pendingResize = nil
+        }
+        if next == .adjusting {
+            editorSession &+= 1
+            // A new editor session starts fresh. Any adjustment from the
+            // previous ownership was captured when it changed, so discard a
+            // completion that has not arrived yet rather than let it settle
+            // this session.
+            pendingMove = nil
+            pendingResize = nil
         }
         presentation = next
         if next == .hidden {
@@ -151,6 +183,14 @@ final class OverlayManager: NSObject, ObservableObject {
         let size = CGSize(width: OverlaySettingsStore.width, height: OverlaySettingsStore.height)
         let origin = convertNormalizedToScreenOrigin(normX: normX, normY: normY, size: size, screen: targetScreen)
         let frame = OverlayPlacement.clamp(CGRect(origin: origin, size: size), to: targetScreen.visibleFrame)
+        setFrameProgrammatically(frame, for: panel)
+    }
+
+    /// App-internal placement is never a user adjustment. Suppress tracking
+    /// while the frame changes so window notifications cannot persist it.
+    private func setFrameProgrammatically(_ frame: CGRect, for panel: NSPanel) {
+        isApplyingProgrammaticFrame = true
+        defer { isApplyingProgrammaticFrame = false }
         panel.setFrame(frame, display: false)
     }
 
@@ -162,7 +202,7 @@ final class OverlayManager: NSObject, ObservableObject {
         let screens = NSScreen.screens
         if let screen = screens.max(by: { intersectionArea(frame, $0.visibleFrame) < intersectionArea(frame, $1.visibleFrame) }),
            intersectionArea(frame, screen.visibleFrame) > 0 {
-            panel.setFrame(OverlayPlacement.clamp(frame, to: screen.visibleFrame), display: false)
+            setFrameProgrammatically(OverlayPlacement.clamp(frame, to: screen.visibleFrame), for: panel)
         } else {
             positionPanelInitial(panel)
         }
@@ -173,13 +213,64 @@ final class OverlayManager: NSObject, ObservableObject {
         return intersection.isNull ? 0 : intersection.width * intersection.height
     }
 
+    /// Explicit start for a header drag. AppKit's `windowWillMove` also signals
+    /// this, but recording the user's intent here keeps ownership correct if a
+    /// transient click-away closes the editor first.
+    func beginUserMove(for panel: NSPanel) {
+        beginUserAdjustment(for: panel, resize: false, explicit: true)
+    }
+
     func savePosition(for panel: NSPanel) {
-        guard panel === self.panel, isAdjustable, let screen = panel.screen else { return }
+        guard panel === self.panel else { return }
+
+        // This is the definitive end of the header drag (after performDrag).
+        // Validate the tracked move before consuming it; an unmatched pending
+        // belongs to another session and must be left alone.
+        if let pending = pendingMove {
+            guard pending.session == editorSession else { return }
+            pendingMove = nil
+            persistPosition(for: panel, fallbackScreen: pending.screen)
+            return
+        }
+        // A live drag whose start was not tracked still persists its frame.
+        guard isAdjustable else { return }
+        persistPosition(for: panel, fallbackScreen: nil)
+    }
+
+    private func persistPosition(for panel: NSPanel, fallbackScreen: NSScreen?) {
+        guard let screen = persistenceScreen(for: panel, fallback: fallbackScreen) else { return }
         let origin = panel.frame.origin
         let normalized = convertScreenOriginToNormalized(origin: origin, size: panel.frame.size, screen: screen)
         defaults.set(normalized.x, forKey: positionXKey)
         defaults.set(normalized.y, forKey: positionYKey)
         defaults.set(screen.displayID, forKey: screenIdKey)
+    }
+
+    /// The editor can lose ownership before the native completion arrives.
+    /// Snapshot a genuine in-flight adjustment now; its completion can still
+    /// refine the values while it belongs to the same editor session.
+    private func capturePendingAdjustments() {
+        guard let panel else { return }
+        if let pending = pendingMove, pending.session == editorSession {
+            persistPosition(for: panel, fallbackScreen: pending.screen)
+        }
+        if let pending = pendingResize, pending.session == editorSession {
+            // A left/top-edge resize also changes the frame origin, so the
+            // complete adjusted frame is part of the user's geometry.
+            persistPosition(for: panel, fallbackScreen: pending.screen)
+            persistOverlaySize(from: panel)
+        }
+    }
+
+    private func persistenceScreen(for panel: NSPanel, fallback: NSScreen?) -> NSScreen? {
+        if let screen = panel.screen { return screen }
+        let frame = panel.frame
+        let screens = NSScreen.screens
+        if let screen = screens.max(by: { intersectionArea(frame, $0.visibleFrame) < intersectionArea(frame, $1.visibleFrame) }),
+           intersectionArea(frame, screen.visibleFrame) > 0 {
+            return screen
+        }
+        return fallback ?? loadPosition().screen ?? NSScreen.main ?? screens.first
     }
 
     private func loadPosition() -> (screen: NSScreen?, normX: CGFloat, normY: CGFloat) {
@@ -212,22 +303,77 @@ final class OverlayManager: NSObject, ObservableObject {
     }
 }
 
-// MARK: - NSWindowDelegate (persist overlay size when user resizes the panel)
+// MARK: - NSWindowDelegate (persist a genuine user move or resize)
 extension OverlayManager: NSWindowDelegate {
-    func windowDidEndLiveResize(_ notification: Notification) {
-        guard let panel = notification.object as? NSPanel, panel === self.panel, isAdjustable else { return }
-        persistOverlaySize(from: panel)
+    func windowWillMove(_ notification: Notification) {
+        guard let panel = notification.object as? NSPanel, panel === self.panel else { return }
+        beginUserAdjustment(for: panel, resize: false)
     }
 
-    private func persistOverlaySize(from panel: NSPanel) {
+    func windowDidMove(_ notification: Notification) {
+        guard let panel = notification.object as? NSPanel, panel === self.panel,
+              !isApplyingProgrammaticFrame, !panel.inLiveResize else { return }
+        guard let pending = pendingMove, pending.session == editorSession else { return }
+        // AppKit posts this repeatedly for one continuous drag. Keep the move
+        // tracked so the close capture and the explicit `savePosition`
+        // completion after performDrag can settle the latest frame. Only a
+        // post-close notification is a completion that may arrive alone.
+        if !isAdjustable {
+            persistPosition(for: panel, fallbackScreen: pending.screen)
+        }
+    }
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        guard let panel = notification.object as? NSPanel, panel === self.panel else { return }
+        beginUserAdjustment(for: panel, resize: true)
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard let panel = notification.object as? NSPanel, panel === self.panel,
+              !isApplyingProgrammaticFrame else { return }
+        if let pending = pendingResize {
+            guard pending.session == editorSession else { return }
+            pendingResize = nil
+            // A left/top-edge resize also changes the frame origin, so persist
+            // the complete adjusted frame.
+            persistPosition(for: panel, fallbackScreen: pending.screen)
+            persistOverlaySize(from: panel)
+        } else {
+            // A resize that started while the editor still owned the panel.
+            guard isAdjustable else { return }
+            persistPosition(for: panel, fallbackScreen: nil)
+            persistOverlaySize(from: panel)
+        }
+    }
+
+    fileprivate func beginUserAdjustment(for panel: NSPanel, resize: Bool, explicit: Bool = false) {
+        guard !isApplyingProgrammaticFrame else { return }
+        if resize {
+            // A live resize is inherently a user gesture and may start just
+            // after the transient close ordered the panel out.
+            guard isAdjustable || presentation == .hidden else { return }
+        } else {
+            // A move starts under editor ownership, or is the continuation of
+            // the header drag already recorded by `beginUserMove` before the
+            // close. Peeks and the passive settings preview own neither, and a
+            // live resize is not a move.
+            guard !panel.inLiveResize, explicit || isAdjustable || pendingMove != nil else { return }
+        }
+        let pending = PendingAdjustment(session: editorSession, screen: panel.screen)
+        if resize {
+            pendingResize = pending
+        } else {
+            pendingMove = pending
+        }
+    }
+
+    fileprivate func persistOverlaySize(from panel: NSPanel) {
         let newSize = panel.contentLayoutRect.size
         OverlaySettingsStore.width = newSize.width
         OverlaySettingsStore.height = newSize.height
         // Re-render rootView to ensure SwiftUI frame reflects latest store values
         hostingView?.rootView = OverlayPreviewView(text: memoText, adjustable: isAdjustable)
     }
-    
-
 }
 
 private extension NSScreen {
