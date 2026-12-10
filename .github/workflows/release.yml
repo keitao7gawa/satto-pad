@@ -7,6 +7,11 @@ on:
         description: 'Type PUBLISH to publish an unsigned DMG and create a release tag.'
         required: true
         type: string
+      sync_homebrew:
+        description: 'After a successful publication, also update the Homebrew tap Cask.'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -83,3 +88,10 @@ jobs:
           name: SattoPad ${{ steps.version.outputs.version }}
           files: build/release/SattoPad.dmg
           generate_release_notes: true
+
+      - name: Sync Homebrew Cask
+        if: success() && inputs.sync_homebrew == true
+        shell: bash
+        run: scripts/update-homebrew-cask.sh "${{ steps.version.outputs.version }}" build/release/SattoPad.dmg
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
