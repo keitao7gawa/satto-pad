@@ -8,9 +8,7 @@
 
 import SwiftUI
 import AppKit
-#if canImport(KeyboardShortcuts)
 import KeyboardShortcuts
-#endif
 
 struct OverlayHeaderView: View {
     @Binding var overlayOpacity: Double
@@ -56,10 +54,8 @@ struct OverlayHeaderView: View {
             }
 
             // Hotkey recorder (when available)
-            #if canImport(KeyboardShortcuts)
             KeyboardShortcuts.Recorder(for: .toggleSattoPad, onChange: { _ in shortcutChanged() })
                 .accessibilityLabel("プレビューのショートカット")
-            #endif
 
             // Trailing pair: … + ×
             HStack(spacing: HeaderLayoutConstants.trailingPairSpacing) {
@@ -68,7 +64,6 @@ struct OverlayHeaderView: View {
                     Button("空のメモを作成…", action: createMemo).disabled(!canManageMemos)
                     Button("ファイルから再読み込み", action: reloadFromDisk)
                     Divider()
-                    #if canImport(KeyboardShortcuts)
                     Button("ショートカットを無効にする") {
                         KeyboardShortcuts.setShortcut(nil, for: .toggleSattoPad)
                         shortcutChanged()
@@ -78,7 +73,6 @@ struct OverlayHeaderView: View {
                         shortcutChanged()
                     }
                     Divider()
-                    #endif
                     Button("About SattoPad", action: { showAboutSheet = true })
                     Divider()
                     Button("終了する", action: { NSApplication.shared.terminate(nil) })

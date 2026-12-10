@@ -6,7 +6,6 @@
 //
 
 import Foundation
-#if canImport(KeyboardShortcuts)
 import KeyboardShortcuts
 
 extension KeyboardShortcuts.Name {
@@ -17,4 +16,3 @@ extension KeyboardShortcuts.Name {
         Self("toggleSattoPad", default: shortcut)
     }
 }
-#endif

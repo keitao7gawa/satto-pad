@@ -1,0 +1,43 @@
+name: Verify Satto Pad
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned packages
+        shell: bash
+        run: |
+          xcodebuild -resolvePackageDependencies -project SattoPad.xcodeproj -scheme SattoPad \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/packages" -onlyUsePackageVersionsFromResolvedFile
+
+      - name: Isolated regressions
+        shell: bash
+        run: |
+          ruby tests/WorkflowSafety.rb
+          bash scripts/test-storage.sh
+          bash scripts/test-catalog.sh
+          bash scripts/test-overlay.sh
+          bash scripts/test-shortcut-settings.sh "$RUNNER_TEMP/packages/checkouts/KeyboardShortcuts"
+
+      - name: Build unsigned Universal binary
+        shell: bash
+        run: |
+          xcodebuild -project SattoPad.xcodeproj -scheme SattoPad -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/packages" -disableAutomaticPackageResolution \
+            -skipPackageUpdates CODE_SIGNING_ALLOWED=NO build
+          binary="$RUNNER_TEMP/DerivedData/Build/Products/Release/SattoPad.app/Contents/MacOS/SattoPad"
+          architectures=" $(lipo -archs "$binary") "
+          [[ "$architectures" == *" arm64 "* && "$architectures" == *" x86_64 "* ]]

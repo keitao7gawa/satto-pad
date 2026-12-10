@@ -25,20 +25,18 @@ For an offline repeat, skip the resolution command and use an isolated copy of t
 
 If Xcode fails before loading the project with a required `IDESimulatorFoundation` / `DVTDownloads` symbol, check first-launch status before debugging the app. On the baseline machine, Xcode 27.2 was installed over stale 16.4 system components. With approval to install Apple's components, `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer /usr/bin/xcodebuild -runFirstLaunch` updated them and resolved the error. It did not change the system-wide selected Xcode.
 
-## Common Commands
-- `xcodebuild -scheme SattoPad -configuration Debug build`: Compiles the app for local development. Use the `Release` configuration before distributing binaries.
-- The baseline project declares XCTest targets but has no tracked test source. Do not launch hosted tests using the normal app identity against existing preferences or notes. A `build-for-testing` build checks target wiring without launching the app; behavior tests need an isolated fixture or an unhosted target.
-- `xcrun xctrace record --template 'Time Profiler' --launch SattoPad.app`: Profiles CPU usage during overlay activation.
+## Regression checks
 
-## IDE Tips
-- Use the SattoPad scheme’s Run configuration to target `My Mac (Designed for)` and ensure the menu bar app launches correctly.
-- Toggle the Environment Overrides panel in Xcode to simulate different Accessibility permission states during debugging.
+Run without launching the installed app or touching user notes:
 
-## Continuous Integration
-- Reproduce the GitHub Actions workflow locally with `xcodebuild` to avoid CI regressions.
-- When adding new schemes or targets, mark them as shared so automation can discover them.
+```sh
+ruby tests/WorkflowSafety.rb
+bash scripts/test-storage.sh
+bash scripts/test-catalog.sh
+bash scripts/test-overlay.sh
+bash scripts/test-shortcut-settings.sh "$scratch/packages/checkouts/KeyboardShortcuts"
+```
 
-## Packaging & Distribution
-- Update signing identities in `SattoPad.xcodeproj` when preparing TestFlight or direct distribution builds.
-- Export notarized builds using `xcodebuild -scheme SattoPad -configuration Release archive` followed by `xcodebuild -exportArchive`. Document any required entitlements in the release notes.
-- See [release.md](release.md) for the GitHub Actions DMG workflow, including the `[release]` commit-message trigger and local packaging commands.
+Use the clean checkout of the locked KeyboardShortcuts revision. These fixtures cover data and state transitions but are not evidence of physical keyboard delivery or Intel runtime behavior.
+
+The read-only [verification workflow](../.github/workflows/verify.yml) performs these checks and verifies the unsigned Universal Release binary. [Publishing](release.md) is separate and always manual.

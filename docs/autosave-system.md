@@ -3,7 +3,7 @@
 ## File selection
 
 - The built-in path is `~/Documents/SattoPad/SattoPad.md`. Only an uninitialized built-in memo may be created automatically. Once it has been read or written successfully, a missing file cannot be recreated by autosave after a restart. For pre-upgrade users with no prior local initialization marker, a missing built-in file cannot be distinguished from a first-ever launch.
-- `MemoAssignmentStore` still holds the default reference and per-Space overrides. Only its migration layer reads the old single-file preferences. The editor resolves the selected reference exclusively: a stored bookmark that cannot be resolved requires reselection, even when something exists at its old path. A reference without a bookmark uses its own recorded absolute path.
+- `MemoCatalog` owns the explicitly selected memo and reads v1 Space assignments or legacy single-file preferences only when migrating. Old preferences and source files are left untouched. Missing or unresolvable references remain listed; unknown or corrupt catalogs are not reset. The editor resolves the selected reference exclusively: a stored bookmark that cannot be resolved requires reselection, even when something exists at its old path. A reference without a bookmark uses its own recorded absolute path.
 - During a load, the editor and preview show the loading state rather than another memo's contents. A missing, unreadable, or non-UTF-8 target cannot receive edits. Security scope spans each operation and stays acquired while a file observation descriptor is live. A stale but resolvable bookmark can be used; access that stops working requires explicit reselection rather than an automatic preference rewrite.
 
 ## Saving and conflicts
@@ -18,4 +18,4 @@
 
 From an isolated checkout, run `bash scripts/test-storage.sh`. The script compiles only production storage files and a non-hosted test driver. It uses temporary files and isolated test preferences, without launching Satto Pad. It covers target selection and editor generations, conflicting writes and deletion, failed bookmarks, atomic replacement, safe first creation, and the flush gate used by Quit. Tested on local APFS without exercising macOS UI permissions.
 
-Use a separate test app identity and dummy notes for a future manual check of long-press preview, permission revocation, normal Quit, and Space reassignment. Do not use the installed app's default file for regression tests.
+Use a separate test app identity and dummy notes for a future manual check of long-press preview, permission revocation, normal Quit, and explicit memo selection across Space changes. Do not use the installed app's default file for regression tests.

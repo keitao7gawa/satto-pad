@@ -1,25 +1,7 @@
-# Configuration and Security
+# Configuration and security
 
-## Entitlements & Permissions
-- `SattoPad.entitlements` defines sandbox capabilities. Review every change for compatibility with App Store notarization.
-- The Accessibility permission (`kAXTrustedCheckOptionPrompt`) is mandatory for global hotkeys. Update onboarding copy whenever hotkey behavior changes.
-
-## File Storage
-- Default notes are stored at `~/Documents/SattoPad.md`. Allow users to relocate the file, and persist the security-scoped bookmark via `MarkdownStore`.
-- When altering default paths, ensure migration logic preserves existing bookmarks and that documentation reflects the new location.
-
-## Hotkey Handling
-- `KeyboardShortcutsSupport.swift` manages registration. Handle conflicts gracefully by surfacing errors through the UI.
-- Record any new keyboard shortcuts in release notes and README tables.
-
-## External Integrations
-- The app has no network dependencies. Avoid introducing network calls without an explicit security review.
-- If future integrations require network access, document API endpoints, authentication requirements, and accepted data flows here.
-
-## Diagnostics
-- Log non-sensitive warnings via `lastWarningMessage` in `MarkdownStore` and ensure user-facing alerts respect localization.
-- Capture crash details with `log stream` during QA and attach sanitized logs to issue reports.
-
-## Release Readiness
-- Before shipping, run through the manual verification checklist for hotkeys, overlay rendering, and markdown synchronization.
-- Keep notarization scripts or commands version-controlled if added, and note any keychain or signing prerequisites.
+- Notes are UTF-8 Markdown; the built-in path is `~/Documents/SattoPad/SattoPad.md`. File references and explicit selection are local preferences. See [autosave and migration](autosave-system.md) for security-scoped access, external changes and recovery.
+- The current entitlement file does not enable App Sandbox. A successful unsigned Universal build is not proof of signing, sandboxing, or notarization.
+- The configured shortcut uses the required KeyboardShortcuts package, not an app-owned global event monitor. Do not request Accessibility or Input Monitoring simply to test the shortcut. Use a disposable app identity and test chord for native validation.
+- MarkdownUI uses its default block and inline image loaders. Rendering an external image may contact the image host; do not promise that previewing arbitrary Markdown is network-free.
+- Do not attach note text, real bookmark data, private paths, or credential-bearing image URLs to diagnostics. Test exclusively with dummy notes.

@@ -27,6 +27,7 @@ xcodebuild \
   -configuration "$CONFIGURATION" \
   -derivedDataPath "$BUILD_DIR/DerivedData" \
   -destination "generic/platform=macOS" \
+  -onlyUsePackageVersionsFromResolvedFile \
   MARKETING_VERSION="$VERSION" \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   CODE_SIGNING_ALLOWED="$CODE_SIGNING_ALLOWED" \

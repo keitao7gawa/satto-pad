@@ -1,5 +1,7 @@
 # Development Roadmap
 
+This document records the original milestone plan. For shipped behavior and the current candidate, use the [README](../README.md).
+
 ## Product Vision
 SattoPad is a macOS menu bar memo app that prioritizes rapid capture and recall. Users press a global shortcut (default `Cmd + Shift + T`) to surface a lightweight overlay, while editing lives in a focused popover. The roadmap keeps the experience fast, distraction-free, and reliable.
 

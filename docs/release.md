@@ -1,43 +1,7 @@
-# Release Workflow
+# Verification and public release
 
-SattoPad publishes a DMG from GitHub Actions when a commit pushed to `main`
-contains `[release]` in the head commit message.
+Pushing a commit (even with `[release]` in its message) and opening a pull request trigger **verification only**. The verification workflow has read-only repository permissions, runs isolated fixtures and performs an unsigned Universal build. Manual **Verify Satto Pad** runs also do not publish anything.
 
-## Trigger
+**Release DMG** is a separate, public action, not a validation button. Only after explicit release approval, dispatch it on `main` with the exact confirmation `PUBLISH`. It re-runs verification on the same revision before the job with write permission can build and publish. This creates a GitHub Release and tag pointing to that revision and attaches the unsigned DMG. The next version uses the latest semantic tag plus one patch (or the project version when no tag exists). This workflow does not update Homebrew.
 
-- Push to `main` with `[release]` in the latest commit message.
-- Manual runs through `workflow_dispatch` are also allowed for validation.
-- Pushes to `main` without `[release]` skip the release job.
-
-## Versioning
-
-The workflow reads the latest semantic tag matching `vX.Y.Z` and increments the
-patch version.
-
-Example:
-
-- Latest tag: `v1.1.0`
-- Next release: `v1.1.1`
-
-If no semantic release tag exists yet, the workflow uses the app's
-`MARKETING_VERSION` as the first release version.
-
-## Artifact
-
-The workflow builds `SattoPad.app`, packages it as `SattoPad.dmg`, creates a
-GitHub Release, and attaches the DMG.
-
-The current workflow builds an unsigned DMG. Developer ID signing and
-notarization should be added before relying on the artifact as a polished public
-distribution.
-
-## Local Packaging
-
-Run the same packaging path locally:
-
-```sh
-VERSION="$(scripts/read-version.sh)" scripts/build-release.sh
-scripts/create-dmg.sh build/release/SattoPad.app build/release/SattoPad.dmg
-```
-
-The DMG checksum is printed by `scripts/create-dmg.sh`.
+For a local unsigned build without publication, follow [build-and-test.md](build-and-test.md). Signing, notarization and testing Gatekeeper on another machine are separate distribution work; a successful build does not prove those have been performed.
