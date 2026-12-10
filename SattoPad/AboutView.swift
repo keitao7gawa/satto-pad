@@ -11,7 +11,6 @@ import AppKit
 struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showLicenseSheet: Bool = false
-    @State private var escapeKeyMonitor: Any?
     
     var body: some View {
         VStack(spacing: 0) {
@@ -134,20 +133,15 @@ struct AboutView: View {
             VStack {
                 Divider()
                 Button("Close") {
-                    closeAboutOnly()
+                    dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
                 .buttonStyle(.borderedProminent)
                 .padding(.top, 16)
                 .padding(.bottom, 24)
             }
         }
         .frame(width: 400, height: 600)
-        .onAppear {
-            setupEscapeKeyMonitor()
-        }
-        .onDisappear {
-            removeEscapeKeyMonitor()
-        }
         .sheet(isPresented: $showLicenseSheet) {
             LicenseView()
         }
@@ -218,55 +212,6 @@ struct AboutView: View {
         NSWorkspace.shared.open(url)
     }
     
-    // MARK: - Escape Key Handling
-    
-    private func setupEscapeKeyMonitor() {
-        escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // keyCode 53 == Escape
-            if event.keyCode == 53 {
-                DispatchQueue.main.async {
-                    self.closeAboutAndPopover()
-                }
-                return nil // consume the key event
-            }
-            return event
-        }
-    }
-    
-    private func removeEscapeKeyMonitor() {
-        if let monitor = escapeKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            escapeKeyMonitor = nil
-        }
-    }
-    
-    private func closeAboutOnly() {
-        // Close only the About view (V_about) - Close button behavior
-        dismiss()
-    }
-    
-    private func closeAboutAndPopover() {
-        // First, close the About view (V_about)
-        dismiss()
-        
-        // Then, after a short delay, close the popup overlay and adjustment mode overlay
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            // Close adjustment mode overlay (O_adjust) if it's active
-            OverlayManager.shared.setAdjustable(false)
-            OverlayManager.shared.hide()
-            
-            // Close the popup overlay (O_popup) - ensure it's closed
-            if let keyWindow = NSApp.keyWindow {
-                keyWindow.performClose(nil)
-            }
-            // Also try to close any popover windows
-            for window in NSApp.windows {
-                if window.isVisible && window != NSApp.keyWindow {
-                    window.performClose(nil)
-                }
-            }
-        }
-    }
 }
 
 // MARK: - Supporting Views

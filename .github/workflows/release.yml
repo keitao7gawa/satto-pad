@@ -1,19 +1,33 @@
 name: Release DMG
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type PUBLISH to publish an unsigned DMG and create a release tag.'
+        required: true
+        type: string
+      sync_homebrew:
+        description: 'After a successful publication, also update the Homebrew tap Cask.'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'PUBLISH'
+    uses: ./.github/workflows/verify.yml
+
   release:
-    name: Build, publish DMG, and sync Homebrew
+    needs: verify
+    permissions:
+      contents: write
+    name: Build and publish DMG
     runs-on: macos-15
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release]')
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'PUBLISH'
 
     steps:
       - name: Checkout
@@ -69,14 +83,15 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          target_commitish: ${{ github.sha }}
           tag_name: ${{ steps.version.outputs.tag }}
           name: SattoPad ${{ steps.version.outputs.version }}
           files: build/release/SattoPad.dmg
           generate_release_notes: true
 
       - name: Sync Homebrew Cask
+        if: success() && inputs.sync_homebrew == true
+        shell: bash
+        run: scripts/update-homebrew-cask.sh "${{ steps.version.outputs.version }}" build/release/SattoPad.dmg
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          bash scripts/update-homebrew-cask.sh "$VERSION" build/release/SattoPad.dmg

@@ -1,598 +1,708 @@
-//
-//  MarkdownStore.swift
-//  SattoPad
-//
-//  Manages autosave/load of a Markdown file with debounced writes.
-//  Refactored for improved readability and maintainability with separated concerns.
-//
-
-import Foundation
 import AppKit
 import Darwin
+import Foundation
 import UniformTypeIdentifiers
 
+@MainActor
 final class MarkdownStore: ObservableObject {
     static let shared = MarkdownStore()
 
-    @Published private(set) var text: String = ""
-    @Published var isSaving: Bool = false
+    enum Phase: Equatable {
+        case loading, ready, unavailable
+    }
+
+    /// A confirmed external change is recoverable only by copying the draft or explicitly
+    /// discarding it. Other write failures may be retried without weakening that protection.
+    enum SaveBlock: Equatable {
+        case conflict
+        case retryable
+    }
+
+    enum RecoveryTarget: Equatable {
+        case current(UUID)
+        case failedSwitch(UUID)
+
+        var id: UUID {
+            switch self {
+            case .current(let id), .failedSwitch(let id): return id
+            }
+        }
+    }
+
+    struct SelectionFailure: Equatable {
+        let id: UUID
+        let message: String
+    }
+
+    @Published private(set) var text = ""
+    @Published private(set) var phase = Phase.loading
+    @Published private(set) var fileName = ""
+    @Published private(set) var editorGeneration: UInt64 = 0
+    @Published private(set) var isSaving = false
+    @Published private(set) var saveBlock: SaveBlock?
+    @Published private(set) var selectionFailure: SelectionFailure?
     @Published var lastErrorMessage: String?
     @Published var lastWarningMessage: String?
 
+    var saveIsBlocked: Bool { saveBlock != nil }
+    var unavailableSelectionID: UUID? { selectionFailure?.id }
+
+    private struct Document {
+        let reference: MemoFileReference
+        let generation: UInt64
+        var target: MemoTarget?
+        var baseline: MemoSnapshot?
+        var savedText = ""
+        var canBootstrap = false
+    }
+
+    private struct WriteRequest {
+        let generation: UInt64
+        let target: MemoTarget
+        let baseline: MemoSnapshot
+        let text: String
+    }
+
+    // Document state has only one owner (the main actor). The worker never consults UI state.
     private let ioQueue = DispatchQueue(label: "dev.sattopad.markdown.io", qos: .utility)
-    private var pendingSaveWorkItem: DispatchWorkItem?
+    private lazy var disk = MemoDisk(queue: ioQueue)
+    private let defaults: UserDefaults
+    private let defaultURL: URL
+    private let materializedKey = "sattoPad.builtInMemoMaterialized.v1"
+    private var document: Document?
+    private var nextSelection: MemoFileReference?
+    private var saveTimer: DispatchWorkItem?
+    private var timerVersion: UInt64 = 0
+    private var flushWaiters: [(Bool) -> Void] = []
+    private var reloadAfterWrite = false
+    private var selectionIntent: UInt64 = 0
 
-    private let defaults = UserDefaults.standard
-    private let pathKey = "sattoPad.markdownPath"
-    private let bookmarkKey = "sattoPad.markdownBookmark"
-    private var lastSavedText: String = ""
-    private var lastWriteAt: Date?
-    private var activeMemoFile: MemoFileReference?
-
-    // File monitoring (external changes)
-    private var fileMonitor: DispatchSourceFileSystemObject?
-    private var monitoredFD: Int32 = -1
-    private var monitoredURL: URL?
-
-    private init() {}
-
-    // MARK: - Public API
-
-    func loadOnLaunch() {
-        activeMemoFile = MemoAssignmentStore.shared.memoFileForActiveDesktop()
-        readCurrentFile()
+    init(defaults: UserDefaults = .standard, defaultURL: URL? = nil) {
+        self.defaults = defaults
+        self.defaultURL = defaultURL ?? URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Documents/SattoPad/SattoPad.md")
     }
 
-    func activateMemoFile(_ memoFile: MemoFileReference) {
-        guard activeMemoFile != memoFile else { return }
-        saveNow()
-        activeMemoFile = memoFile
-        readCurrentFile()
+    var hasPendingChanges: Bool {
+        guard let document else { return false }
+        return text != document.savedText
     }
 
-    func setTextAndScheduleAutosave(_ newText: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.text = newText
+    var previewText: String {
+        Self.previewText(text, phase: phase)
+    }
+
+    static func previewText(_ text: String, phase: Phase) -> String {
+        switch phase {
+        case .loading: return "メモを読み込み中…"
+        case .ready: return text
+        case .unavailable: return "メモを開けません。保存先とアクセス権を確認してください。"
         }
-        scheduleDebouncedSave()
     }
 
-    func saveNow() {
-        cancelPendingSave()
-        performSave()
+    func loadOnLaunch(catalog: MemoCatalog? = nil) {
+        let catalog = catalog ?? .shared
+        guard let ref = catalog.selected else {
+            phase = .unavailable
+            lastErrorMessage = catalog.error
+            return
+        }
+        activateMemoFile(ref)
+    }
+
+    func activateMemoFile(_ reference: MemoFileReference) {
+        if document?.reference == reference {
+            // A → B → A while A is saving: the latest selection cancels the queued switch.
+            nextSelection = nil
+            return
+        }
+        nextSelection = reference
+        flush()
+    }
+
+    func setTextAndScheduleAutosave(_ newText: String, generation: UInt64? = nil) {
+        guard phase == .ready, !reloadAfterWrite, generation == nil || generation == editorGeneration else { return }
+        guard text != newText else { return }
+        text = newText
+        if saveBlock != nil, !hasPendingChanges, let document, let target = document.target {
+            saveBlock = nil
+            installMonitor(target, generation: document.generation)
+            return
+        }
+        if !isSaving, saveBlock == nil { scheduleSave() }
+    }
+
+    func saveNow() { flush() }
+
+    func flush(_ completion: ((Bool) -> Void)? = nil) {
+        if let completion { flushWaiters.append(completion) }
+        cancelTimer()
+        guard !isSaving else { return }
+        guard hasPendingChanges else {
+            completeFlush(success: true)
+            return
+        }
+        guard !reloadAfterWrite, let document, let target = document.target, let baseline = document.baseline else {
+            completeFlush(success: false)
+            return
+        }
+        let request = WriteRequest(generation: document.generation, target: target, baseline: baseline, text: text)
+        let disk = self.disk
+        isSaving = true
+        ioQueue.async { [weak self] in
+            let result = Result { try disk.save(request.text, to: request.target, baseline: request.baseline) }
+            DispatchQueue.main.async { [weak self] in
+                self?.finishWrite(request, result: result)
+            }
+        }
     }
 
     func reloadFromDisk() {
-        readCurrentFile()
-    }
-
-    func selectSaveLocation() {
-        // First, ask user what they want to do
-        let alert = NSAlert()
-        alert.messageText = "保存先を選択"
-        alert.informativeText = "既存のファイルを選択するか，新しいファイルを作成するかを選択してください．"
-        alert.addButton(withTitle: "既存ファイルを選択")
-        alert.addButton(withTitle: "新しいファイルを作成")
-        alert.addButton(withTitle: "キャンセル")
-        
-        let response = alert.runModal()
-        guard response == .alertFirstButtonReturn || response == .alertSecondButtonReturn else { return }
-        
-        if response == .alertFirstButtonReturn {
-            // Select existing file
-            selectExistingFile()
+        selectionIntent &+= 1
+        guard let document else { return }
+        cancelTimer()
+        nextSelection = nil
+        if isSaving {
+            // Cannot retract a write already submitted. Discard/reload follows that serial write.
+            reloadAfterWrite = true
+            phase = .loading
         } else {
-            // Create new file
-            createNewFile()
-        }
-    }
-    
-    private func selectExistingFile() {
-        let panel = NSOpenPanel()
-        panel.title = "既存ファイルを選択"
-        panel.prompt = "選択"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if #available(macOS 12.0, *) {
-            var types: [UTType] = [.plainText]
-            if let md = UTType(filenameExtension: "md") { types.insert(md, at: 0) }
-            if let mdx = UTType(filenameExtension: "markdown") { types.append(mdx) }
-            panel.allowedContentTypes = types
-        } else {
-            panel.allowedFileTypes = ["md", "markdown", "txt"]
-        }
-
-        let response = panel.runModal()
-        guard response == .OK, let url = panel.url else { return }
-        
-        let targetURL = url
-
-        activeMemoFile = MemoAssignmentStore.shared.updateActiveMemoFileLocation(to: targetURL)
-
-        // Load existing file
-        accessURL(targetURL) { accessibleURL in
-            readFile(at: accessibleURL)
-            startFileMonitor(for: accessibleURL)
-        }
-    }
-    
-    private func createNewFile() {
-        // First select directory
-        let panel = NSOpenPanel()
-        panel.title = "保存先ディレクトリを選択"
-        panel.prompt = "選択"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-
-        let response = panel.runModal()
-        guard response == .OK, let url = panel.url else { return }
-        
-        // Then ask for filename with existence check
-        var filename = "SattoPad.md"
-        var targetURL = url.appendingPathComponent(filename)
-        
-        // Check if file already exists and ask for different name if needed
-        while FileManager.default.fileExists(atPath: targetURL.path) {
-            let conflictAlert = NSAlert()
-            conflictAlert.messageText = "ファイルが既に存在します"
-            conflictAlert.informativeText = "「\(filename)」は既に存在します．別の名前を入力するか，自動で番号を付けて作成できます．"
-            
-            let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
-            textField.stringValue = filename
-            conflictAlert.accessoryView = textField
-            
-            conflictAlert.addButton(withTitle: "作成")
-            conflictAlert.addButton(withTitle: "番号を付けて作成")
-            conflictAlert.addButton(withTitle: "キャンセル")
-            
-            let conflictResponse = conflictAlert.runModal()
-            guard conflictResponse == .alertFirstButtonReturn || conflictResponse == .alertSecondButtonReturn else { return }
-            
-            if conflictResponse == .alertSecondButtonReturn {
-                // Auto-generate filename with number
-                filename = generateUniqueFilename(baseName: filename, in: url)
-                targetURL = url.appendingPathComponent(filename)
-            } else {
-                // User provided custom filename
-                let newFilename = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !newFilename.isEmpty else {
-                    // Show error for empty filename
-                    let errorAlert = NSAlert()
-                    errorAlert.messageText = "ファイル名が空です"
-                    errorAlert.informativeText = "有効なファイル名を入力してください．"
-                    errorAlert.addButton(withTitle: "OK")
-                    errorAlert.runModal()
-                    continue
-                }
-                
-                filename = newFilename
-                targetURL = url.appendingPathComponent(filename)
-            }
-        }
-        
-        activeMemoFile = MemoAssignmentStore.shared.updateActiveMemoFileLocation(to: targetURL)
-
-        // Create new file with current text
-        accessURL(targetURL) { accessibleURL in
-            ensureParentDirectoryExists(for: accessibleURL)
-            _ = writeString(text, to: accessibleURL)
-            startFileMonitor(for: accessibleURL)
+            startSelection(document.reference)
         }
     }
 
-
-    // MARK: - File Name Helpers
-    
-    private func generateUniqueFilename(baseName: String, in directory: URL) -> String {
-        let fileExtension = (baseName as NSString).pathExtension
-        let nameWithoutExtension = (baseName as NSString).deletingPathExtension
-        
-        var counter = 1
-        var candidateName = baseName
-        
-        while FileManager.default.fileExists(atPath: directory.appendingPathComponent(candidateName).path) {
-            if fileExtension.isEmpty {
-                candidateName = "\(nameWithoutExtension) \(counter)"
-            } else {
-                candidateName = "\(nameWithoutExtension) \(counter).\(fileExtension)"
-            }
-            counter += 1
-        }
-        
-        return candidateName
-    }
-
-    // MARK: - Debounce Management
-    
-    private func scheduleDebouncedSave(delaySeconds: TimeInterval = 1.0) {
-        cancelPendingSave()
-        let work = createSaveWorkItem()
-        pendingSaveWorkItem = work
-        ioQueue.asyncAfter(deadline: .now() + delaySeconds, execute: work)
-    }
-    
-    private func cancelPendingSave() {
-        pendingSaveWorkItem?.cancel()
-        DispatchQueue.main.async { [weak self] in 
-            self?.pendingSaveWorkItem = nil 
-        }
-    }
-    
-    private func createSaveWorkItem() -> DispatchWorkItem {
-        return DispatchWorkItem { [weak self] in
-            self?.performSave()
-        }
-    }
-
-    // MARK: - Save Operations
-    
-    private func performSave() {
-        let currentText = text
-        clearPendingSaveWorkItem()
-        
-        guard shouldSaveText(currentText) else {
-            isSavingOnMain(false)
+    private func finishWrite(_ request: WriteRequest, result: Result<MemoSnapshot, Error>) {
+        guard document?.generation == request.generation else { return }
+        isSaving = false
+        if reloadAfterWrite, let reference = document?.reference {
+            reloadAfterWrite = false
+            completeFlush(success: false)
+            startSelection(reference)
             return
         }
-        
-        isSavingOnMain(true)
-        saveTextToFile(currentText)
-    }
-    
-    private func clearPendingSaveWorkItem() {
-        DispatchQueue.main.async { [weak self] in 
-            self?.pendingSaveWorkItem = nil 
-        }
-    }
-    
-    private func shouldSaveText(_ currentText: String) -> Bool {
-        return currentText != lastSavedText
-    }
-    
-    private func saveTextToFile(_ text: String) {
-        guard let url = resolveSaveURL() else { return }
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            self.accessURL(url) { accessibleURL in
-                let success = self.writeTextWithRetry(text, to: accessibleURL)
-                self.handleSaveResult(success: success, text: text)
-            }
-        }
-    }
-    
-    private func writeTextWithRetry(_ text: String, to url: URL) -> Bool {
-        ensureParentDirectoryExists(for: url)
-        var success = writeString(text, to: url)
-        
-        if !success {
-            success = retryWriteWithBackoff(text, to: url)
-        }
-        
-        return success
-    }
-    
-    private func retryWriteWithBackoff(_ text: String, to url: URL) -> Bool {
-        for attempt in 1...2 {
-            let delaySeconds = pow(2.0, Double(attempt)) * 0.2
-            Thread.sleep(forTimeInterval: delaySeconds)
-            let success = writeString(text, to: url)
-            if success { return true }
-        }
-        return false
-    }
-    
-    private func handleSaveResult(success: Bool, text: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isSaving = false
-            if success {
-                self.lastSavedText = text
+        switch result {
+        case .success(let snapshot):
+            document?.baseline = snapshot
+            document?.savedText = request.text
+            document?.canBootstrap = false
+            markDefaultMaterialized(request.target)
+            saveBlock = nil
+            installMonitor(request.target, generation: request.generation)
+            // The user may have typed again while the earlier immutable write was running.
+            if hasPendingChanges && (nextSelection != nil || !flushWaiters.isEmpty) {
+                flush()
             } else {
-                self.lastErrorMessage = "保存に失敗しました"
+                completeFlush(success: true)
+                if hasPendingChanges { scheduleSave() }
             }
+        case .failure(let error):
+            reportBlockedSave(error)
+            completeFlush(success: false)
         }
     }
 
-    // MARK: - Read Operations
-    
-    private func readFile(at url: URL) {
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            let content = self.loadFileContent(from: url)
-            let normalized = self.normalizeTextContent(content)
-            self.updateTextOnMain(normalized)
+    private func completeFlush(success: Bool) {
+        let callbacks = flushWaiters
+        flushWaiters.removeAll()
+        if success, let selection = nextSelection {
+            nextSelection = nil
+            startSelection(selection)
         }
-    }
-    
-    private func loadFileContent(from url: URL) -> String {
-        guard FileManager.default.fileExists(atPath: url.path) else { return "" }
-        
-        do {
-            let data = try Data(contentsOf: url)
-            checkFileSize(data)
-            return String(data: data, encoding: .utf8) ?? ""
-        } catch {
-            handleReadError(error)
-            return ""
-        }
-    }
-    
-    private func checkFileSize(_ data: Data) {
-        if data.count > 5_000_000 {
-            #if DEBUG
-            print("[SattoPad] Warning: file size > 5MB (", data.count, ")")
-            #endif
-            DispatchQueue.main.async { [weak self] in
-                self?.lastWarningMessage = "ファイルサイズが大きい可能性があります (\(data.count) bytes)"
-            }
-        }
-    }
-    
-    private func handleReadError(_ error: Error) {
-        DispatchQueue.main.async { [weak self] in
-            self?.lastErrorMessage = "読み込みに失敗しました: \(error.localizedDescription)"
-        }
-    }
-    
-    private func normalizeTextContent(_ content: String) -> String {
-        return content.replacingOccurrences(of: "\r\n", with: "\n")
-                     .replacingOccurrences(of: "\r", with: "\n")
-    }
-    
-    private func updateTextOnMain(_ text: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.text = text
-            self?.lastSavedText = text
-        }
-    }
-
-    // MARK: - URL Resolution and Bookmark Management
-    
-    private func resolveSaveURL() -> URL? {
-        if let url = resolveFromBookmark() {
-            return url
-        }
-        if let url = resolveFromPath() {
-            return url
-        }
-        return createDefaultURL()
-    }
-    
-    private func resolveFromBookmark() -> URL? {
-        let bookmarkData = activeMemoFile?.bookmarkData ?? defaults.data(forKey: bookmarkKey)
-        guard let data = bookmarkData else { return nil }
-        
-        do {
-            var stale = false
-            let url = try URL(resolvingBookmarkData: data, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale)
-            if stale {
-                refreshBookmark(for: url)
-            }
-            return url
-        } catch {
-            logBookmarkError("resolve failed", error: error)
-            return nil
-        }
-    }
-    
-    private func resolveFromPath() -> URL? {
-        if let path = activeMemoFile?.path, !path.isEmpty {
-            return URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-        }
-        guard let path = defaults.string(forKey: pathKey), !path.isEmpty else { return nil }
-        return URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-    }
-    
-    private func createDefaultURL() -> URL {
-        let home = NSHomeDirectory()
-        return URL(fileURLWithPath: home)
-            .appendingPathComponent("Documents")
-            .appendingPathComponent("SattoPad")
-            .appendingPathComponent("SattoPad.md")
-    }
-    
-    private func refreshBookmark(for url: URL) {
-        do {
-            let newData = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
-            if let activeMemoFile {
-                MemoAssignmentStore.shared.updateBookmark(for: activeMemoFile.id, bookmarkData: newData)
-                self.activeMemoFile?.bookmarkData = newData
-            } else {
-                defaults.set(newData, forKey: bookmarkKey)
-            }
-        } catch {
-            logBookmarkError("refresh failed", error: error)
-        }
-    }
-    
-    private func createBookmark(for url: URL) -> Bool {
-        do {
-            let data = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
-            defaults.set(data, forKey: bookmarkKey)
-            return true
-        } catch {
-            logBookmarkError("create failed", error: error)
-            defaults.removeObject(forKey: bookmarkKey)
-            return false
-        }
-    }
-    
-    private func logBookmarkError(_ operation: String, error: Error) {
-        #if DEBUG
-        print("[SattoPad] bookmark \(operation) failed: \(error)")
-        #endif
-    }
-
-    // MARK: - Helpers
-
-    private func isSavingOnMain(_ saving: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            self?.isSaving = saving
-        }
-    }
-
-    private func ensureParentDirectoryExists(for url: URL) {
-        let parent = url.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        } catch {
-            #if DEBUG
-            print("[SattoPad] createDirectory error: \(error)")
-            #endif
-        }
+        for completion in callbacks { completion(success) }
     }
 
     @discardableResult
-    private func writeString(_ string: String, to url: URL) -> Bool {
-        do {
-            try string.write(to: url, atomically: true, encoding: .utf8)
-            lastWriteAt = Date()
-            return true
-        } catch {
-            #if DEBUG
-            print("[SattoPad] write error: \(error)")
-            #endif
-            return false
+    private func beginSelection(_ reference: MemoFileReference) -> UInt64 {
+        cancelTimer()
+        editorGeneration &+= 1
+        let generation = editorGeneration
+        phase = .loading
+        fileName = reference.displayName
+        text = ""
+        saveBlock = nil
+        selectionFailure = nil
+        lastErrorMessage = nil
+        lastWarningMessage = nil
+        let canBootstrap = reference.bookmarkData == nil &&
+            reference.url.standardizedFileURL == defaultURL.standardizedFileURL &&
+            !defaults.bool(forKey: materializedKey)
+        document = Document(reference: reference, generation: generation, canBootstrap: canBootstrap)
+        return generation
+    }
+
+    private func startSelection(_ reference: MemoFileReference) {
+        let generation = beginSelection(reference)
+        let disk = self.disk
+        ioQueue.async { [weak self] in
+            disk.stopWatching()
+            let result = Result { () -> (MemoTarget, MemoSnapshot) in
+                let target = try MemoTarget(reference)
+                return (target, try disk.read(target))
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.document?.generation == generation else { return }
+                switch result {
+                case .success(let (target, snapshot)):
+                    self.document?.target = target
+                    self.applySnapshot(snapshot)
+                    self.installMonitor(target, generation: generation)
+                case .failure(let error):
+                    // An unreadable target can recover on retry. No other memo is consulted.
+                    self.phase = .unavailable
+                    self.lastErrorMessage = "メモを読み込めません: \(error.localizedDescription)"
+                }
+            }
         }
     }
 
-    // MARK: - Security scope access helper
-    private func accessURL(_ url: URL, perform: (URL) -> Void) {
-        var needsStop = false
-        if url.startAccessingSecurityScopedResource() {
-            needsStop = true
-        }
-        defer {
-            if needsStop { url.stopAccessingSecurityScopedResource() }
-        }
-        perform(url)
-    }
-
-    // Expose pending changes state for UI confirm
-    var hasPendingChanges: Bool {
-        // pendingSaveWorkItem が残っていても、テキスト差分が無ければ未保存扱いにしない
-        if text == lastSavedText { return false }
-        return true
-    }
-
-    private func readCurrentFile() {
-        guard let url = resolveSaveURL() else { return }
-        startFileMonitor(for: url)
-        accessURL(url) { accessibleURL in
-            readFile(at: accessibleURL)
+    private func applySnapshot(_ snapshot: MemoSnapshot) {
+        switch snapshot {
+        case .missing where document?.canBootstrap != true:
+            phase = .unavailable
+            text = ""
+            document?.baseline = nil
+            document?.savedText = ""
+            lastErrorMessage = "メモが見つかりません。保存先を再選択してください。"
+        default:
+            document?.baseline = snapshot
+            document?.savedText = snapshot.text
+            text = snapshot.text
+            phase = .ready
+            saveBlock = nil
+            if case .file = snapshot, let target = document?.target {
+                document?.canBootstrap = false
+                markDefaultMaterialized(target)
+            }
+            if snapshot.size > 5_000_000 {
+                lastWarningMessage = "ファイルサイズが大きい可能性があります (\(snapshot.size) bytes)"
+            }
         }
     }
 
-    // MARK: - File Monitoring
-    
-    private func startFileMonitor(for url: URL) {
-        stopFileMonitor()
-        monitoredURL = url
-        
-        guard let fd = openFileForMonitoring(url) else { return }
-        monitoredFD = fd
-        
-        let source = createFileMonitorSource(fd: fd)
-        fileMonitor = source
-        source.resume()
-    }
-    
-    private func openFileForMonitoring(_ url: URL) -> Int32? {
-        var fd: Int32 = -1
-        accessURL(url) { u in
-            fd = open(u.path, O_EVTONLY)
+    private func markDefaultMaterialized(_ target: MemoTarget) {
+        if target.fileURL == defaultURL.standardizedFileURL.resolvingSymlinksInPath(),
+           !defaults.bool(forKey: materializedKey) {
+            defaults.set(true, forKey: materializedKey)
         }
-        
-        guard fd >= 0 else {
-            logMonitorError("open failed", url: url)
-            return nil
-        }
-        
-        return fd
-    }
-    
-    private func createFileMonitorSource(fd: Int32) -> DispatchSourceFileSystemObject {
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .delete, .rename, .attrib, .extend],
-            queue: ioQueue
-        )
-        
-        source.setEventHandler { [weak self] in
-            self?.handleFileEvent()
-        }
-        
-        source.setCancelHandler { [weak self] in
-            self?.closeMonitorFileDescriptor()
-        }
-        
-        return source
-    }
-    
-    private func stopFileMonitor() {
-        fileMonitor?.cancel()
-        fileMonitor = nil
-        closeMonitorFileDescriptor()
-        monitoredURL = nil
-    }
-    
-    private func closeMonitorFileDescriptor() {
-        if monitoredFD >= 0 {
-            close(monitoredFD)
-            monitoredFD = -1
-        }
-    }
-    
-    private func logMonitorError(_ operation: String, url: URL) {
-        #if DEBUG
-        print("[SattoPad] monitor \(operation): \(url.path)")
-        #endif
     }
 
-    private func handleFileEvent() {
-        guard let url = monitoredURL else { return }
-        
-        if shouldIgnoreFileEvent() { return }
-        
-        if !FileManager.default.fileExists(atPath: url.path) {
-            handleFileRemoved()
+    private func scheduleSave() {
+        cancelTimer()
+        let version = timerVersion
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.timerVersion == version else { return }
+            self.flush()
+        }
+        saveTimer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: item)
+    }
+
+    private func cancelTimer() {
+        timerVersion &+= 1
+        saveTimer?.cancel()
+        saveTimer = nil
+    }
+
+    private func reportBlockedSave(_ error: Error) {
+        cancelTimer()
+        if let issue = error as? MemoFileIssue, case .changed = issue {
+            saveBlock = .conflict
+        } else if saveBlock != .conflict {
+            saveBlock = .retryable
+        }
+        lastErrorMessage = "「\(fileName)」の下書きを保持しました。保存せずに留まっています: \(error.localizedDescription)"
+    }
+
+    private func installMonitor(_ target: MemoTarget, generation: UInt64) {
+        let disk = self.disk
+        ioQueue.async { [weak self] in
+            disk.watch(target) { result in
+                DispatchQueue.main.async { [weak self] in
+                    self?.consumeExternalEvent(result, generation: generation)
+                }
+            }
+        }
+    }
+
+    private func consumeExternalEvent(_ result: Result<MemoSnapshot, Error>, generation: UInt64) {
+        guard document?.generation == generation else { return }
+        if isSaving {
+            // A successful write re-arms the watch and scans after installing it.
             return
         }
-        
-        handleExternalFileChange(at: url)
-    }
-    
-    private func shouldIgnoreFileEvent() -> Bool {
-        guard let ts = lastWriteAt else { return false }
-        return Date().timeIntervalSince(ts) < 1.0
-    }
-    
-    private func handleFileRemoved() {
-        stopFileMonitor()
-        scheduleMonitorRestart()
-    }
-    
-    private func scheduleMonitorRestart() {
-        ioQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, let newURL = self.resolveSaveURL() else { return }
-            self.startFileMonitor(for: newURL)
+        switch result {
+        case .success(let snapshot):
+            if document?.baseline == snapshot { return } // includes our own write's verified bytes
+            if hasPendingChanges {
+                reportBlockedSave(MemoFileIssue.changed)
+            } else {
+                applySnapshot(snapshot)
+            }
+        case .failure(let error):
+            if hasPendingChanges {
+                reportBlockedSave(error)
+            } else {
+                phase = .unavailable
+                text = ""
+                document?.baseline = nil
+                document?.savedText = ""
+                lastErrorMessage = "メモを読み込めません: \(error.localizedDescription)"
+            }
         }
     }
-    
-    private func handleExternalFileChange(at url: URL) {
-        if hasPendingChanges {
-            showExternalChangeWarning()
+
+    /// Confirm the current draft is saved before mutating a manual destination setting.
+    func afterSavingCurrentMemo(_ action: @escaping () -> Void) {
+        let generation = editorGeneration
+        nextSelection = nil
+        flush { [weak self] success in
+            guard let self, success else { return }
+            guard self.editorGeneration == generation else {
+                self.lastWarningMessage = "メモが切り替わりました。保存先の変更をやり直してください。"
+                return
+            }
+            action()
+        }
+    }
+
+    // MARK: - Explicit selection. The catalog changes only after a readable target and a safe flush.
+
+    func selectMemo(_ id: UUID, in catalog: MemoCatalog) {
+        selectionIntent &+= 1
+        guard let ref = catalog.state?.entries.first(where: { $0.id == id })?.file else { return }
+        if document?.reference == ref, phase == .ready {
+            // Choosing the already-active memo dismisses a stale failed switch without touching
+            // a live draft or an unrelated save block.
+            selectionFailure = nil
+            nextSelection = nil
+            return
+        }
+        openCandidate(ref, intent: selectionIntent, in: catalog, failedID: id) { try catalog.select(id) }
+    }
+
+    func recoveryTarget(in catalog: MemoCatalog) -> RecoveryTarget? {
+        if phase == .unavailable {
+            return catalog.selected.map { .current($0.id) }
+        }
+        guard phase == .ready, saveBlock == nil, let failure = selectionFailure else { return nil }
+        return .failedSwitch(failure.id)
+    }
+
+    func recoverMemo(in catalog: MemoCatalog, chooseFile: (() -> URL?)? = nil) {
+        guard let recovery = recoveryTarget(in: catalog) else { return }
+        pickMemo(in: catalog, recovery: recovery, chooseFile: chooseFile)
+    }
+
+    func pickMemo(in catalog: MemoCatalog) {
+        pickMemo(in: catalog, recovery: nil, chooseFile: nil)
+    }
+
+    private func pickMemo(in catalog: MemoCatalog, recovery: RecoveryTarget?, chooseFile: (() -> URL?)?) {
+        guard catalog.state != nil else { return }
+        selectionIntent &+= 1
+        let intent = selectionIntent
+        let url: URL?
+        if let chooseFile {
+            url = chooseFile()
         } else {
-            readFile(at: url)
+            let panel = NSOpenPanel()
+            panel.title = recovery == nil ? "メモを追加" : "メモのファイルを再指定"
+            panel.canChooseDirectories = false
+            panel.allowedContentTypes = [.plainText] + ["md", "markdown"].compactMap { UTType(filenameExtension: $0) }
+            url = panel.runModal() == .OK ? panel.url : nil
+        }
+        guard let url, intent == selectionIntent else { return }
+        if let recovery, recoveryTarget(in: catalog) != recovery { return }
+        addPickedFile(url, recovery: recovery, intent: intent, catalog: catalog)
+    }
+
+    func createMemo(in catalog: MemoCatalog) {
+        guard catalog.state != nil else { return }
+        selectionIntent &+= 1
+        let intent = selectionIntent
+        afterSavingCurrentMemo { [weak self] in
+            guard let self, self.selectionIntent == intent else { return }
+            let panel = NSSavePanel()
+            panel.title = "空のメモを作成"
+            panel.nameFieldStringValue = "SattoPad.md"
+            guard panel.runModal() == .OK, let url = panel.url, intent == self.selectionIntent else { return }
+            let disk = self.disk
+            self.ioQueue.async {
+                let result = Result { try disk.create(Data(), at: url) }
+                DispatchQueue.main.async {
+                    guard self.selectionIntent == intent else { return }
+                    switch result {
+                    case .success: self.addPickedFile(url, recovery: nil, intent: intent, catalog: catalog)
+                    case .failure(let error): self.lastErrorMessage = "新しいメモを作成できません: \(error.localizedDescription)"
+                    }
+                }
+            }
         }
     }
-    
-    private func showExternalChangeWarning() {
-        DispatchQueue.main.async { [weak self] in
-            self?.lastWarningMessage = "外部で変更が検出されました。未保存の変更があります。『ファイルから再読み込み』で反映できます。"
+
+    private func addPickedFile(_ url: URL, recovery: RecoveryTarget?, intent: UInt64, catalog: MemoCatalog) {
+        do {
+            let bookmark = try url.bookmarkData(options: .withSecurityScope,
+                                                includingResourceValuesForKeys: nil, relativeTo: nil)
+            let ref = MemoFileReference.make(for: url, bookmarkData: bookmark)
+            openCandidate(ref, intent: intent, in: catalog, failedID: recovery?.id, recovery: recovery) {
+                try catalog.addAndSelect(ref, replacing: recovery?.id)
+            }
+        } catch {
+            lastErrorMessage = "このメモのアクセス権を保存できません。元のメモは変更していません。"
         }
+    }
+
+    private func openCandidate(_ ref: MemoFileReference, intent: UInt64, in catalog: MemoCatalog,
+                               failedID: UUID?, recovery: RecoveryTarget? = nil, commit: @escaping () throws -> Void) {
+        // A probe before flushing could open an obsolete file after a slow save. Keep the old
+        // editor live. If it changes during this read, flush and acquire a fresh snapshot.
+        let disk = self.disk
+        afterSavingCurrentMemo { [weak self] in
+            guard let self, self.selectionIntent == intent else { return }
+            let activeGeneration = self.editorGeneration
+            let canBootstrap = ref.bookmarkData == nil && ref.url.standardizedFileURL == self.defaultURL.standardizedFileURL &&
+                !self.defaults.bool(forKey: self.materializedKey)
+            self.ioQueue.async {
+                let read = Result { () -> (MemoTarget, MemoSnapshot) in
+                    let target = try MemoTarget(ref)
+                    let snapshot = try disk.read(target)
+                    if case .missing = snapshot, !canBootstrap { throw MemoFileIssue.unsafeDestination }
+                    return (target, snapshot)
+                }
+                DispatchQueue.main.async {
+                    guard self.selectionIntent == intent, self.editorGeneration == activeGeneration else { return }
+                    if let recovery, self.recoveryTarget(in: catalog) != recovery { return }
+                    switch read {
+                    case .failure(let error):
+                        let message = "「\(ref.displayName)」を開けません: \(error.localizedDescription)"
+                        if let failedID {
+                            self.selectionFailure = SelectionFailure(id: failedID, message: message)
+                        } else {
+                            self.lastErrorMessage = message
+                        }
+                    case .success(let (target, snapshot)):
+                        if self.hasPendingChanges || self.isSaving {
+                            self.openCandidate(ref, intent: intent, in: catalog, failedID: failedID, recovery: recovery, commit: commit)
+                            return
+                        }
+                        do {
+                            try commit()
+                            guard let selected = catalog.selected else { return }
+                            let generation = self.beginSelection(selected)
+                            self.document?.target = target
+                            self.applySnapshot(snapshot)
+                            self.installMonitor(target, generation: generation)
+                        } catch {
+                            self.lastErrorMessage = "メモ設定を変更できません。別の登録と重複していないか確認してください。"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+}
+
+private enum MemoFileIssue: LocalizedError {
+    case invalidLocation, unavailableBookmark, changed, notPlainText, notRegular, unsafeDestination
+    var errorDescription: String? {
+        switch self {
+        case .invalidLocation: return "メモの保存先が不明です。"
+        case .unavailableBookmark: return "選択済みファイルへのアクセスを復元できません。ファイルを再選択してください。"
+        case .changed: return "別のアプリで変更または削除されたため、自動で上書きしません。"
+        case .notPlainText: return "ファイルを UTF-8 のテキストとして読み込めません。"
+        case .notRegular: return "保存先は通常のファイルではありません。"
+        case .unsafeDestination: return "保存先が変更されました。保存先を再選択してください。"
+        }
+    }
+}
+
+struct MemoTarget {
+    let fileURL: URL
+    let scopeURL: URL
+
+    init(_ reference: MemoFileReference) throws {
+        // A bookmark may track the chosen file across a move. Never borrow another memo's bookmark or path.
+        if let bookmark = reference.bookmarkData {
+            var stale = false
+            guard let scoped = try? URL(resolvingBookmarkData: bookmark,
+                                        options: [.withSecurityScope, .withoutUI, .withoutMounting],
+                                        relativeTo: nil, bookmarkDataIsStale: &stale),
+                  scoped.isFileURL else { throw MemoFileIssue.unavailableBookmark }
+            // A stale but resolvable bookmark is used inside its scope; automatic bookmark writes
+            // are avoided so a delayed result cannot change a different saved assignment.
+            scopeURL = scoped
+            let opened = scoped.startAccessingSecurityScopedResource()
+            defer { if opened { scoped.stopAccessingSecurityScopedResource() } }
+            fileURL = Self.filePath(scoped)
+            return
+        }
+        guard !reference.path.isEmpty, (reference.path as NSString).expandingTildeInPath.hasPrefix("/") else {
+            throw MemoFileIssue.invalidLocation
+        }
+        scopeURL = reference.url
+        fileURL = Self.filePath(scopeURL)
+    }
+
+    static func filePath(_ url: URL) -> URL {
+        url.standardizedFileURL.resolvingSymlinksInPath()
+    }
+}
+
+private enum MemoSnapshot: Equatable {
+    case missing
+    case file(device: dev_t, inode: ino_t, bytes: Data, text: String)
+
+    var text: String {
+        if case .file(_, _, _, let text) = self { return text }
+        return ""
+    }
+
+    var size: Int {
+        if case .file(_, _, let bytes, _) = self { return bytes.count }
+        return 0
+    }
+}
+
+/// The main actor only retains this worker. All operations and monitor handlers run on its queue.
+private final class MemoDisk: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private var sources: [DispatchSourceFileSystemObject] = []
+    private var watchedInode: ino_t?
+    private var watchVersion: UInt64 = 0
+
+    init(queue: DispatchQueue) { self.queue = queue }
+    deinit { for source in sources { source.cancel() } }
+
+    func read(_ target: MemoTarget) throws -> MemoSnapshot {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return try withScope(target.scopeURL) {
+            guard MemoTarget.filePath(target.scopeURL) == target.fileURL else { throw MemoFileIssue.unsafeDestination }
+            return try snapshot(at: target.fileURL)
+        }
+    }
+
+    func save(_ text: String, to target: MemoTarget, baseline: MemoSnapshot) throws -> MemoSnapshot {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return try withScope(target.scopeURL) {
+            guard MemoTarget.filePath(target.scopeURL) == target.fileURL else { throw MemoFileIssue.unsafeDestination }
+            if baseline == .missing {
+                // Only the unmaterialized built-in default can have a writable missing baseline.
+                try FileManager.default.createDirectory(at: target.fileURL.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+            }
+            let coordinator = NSFileCoordinator()
+            var coordinationError: NSError?
+            var result: Result<MemoSnapshot, Error>?
+            coordinator.coordinate(writingItemAt: target.fileURL, options: .forReplacing,
+                                   error: &coordinationError) { url in
+                result = Result {
+                    guard MemoTarget.filePath(url) == target.fileURL else { throw MemoFileIssue.unsafeDestination }
+                    guard try snapshot(at: url) == baseline else { throw MemoFileIssue.changed }
+                    let bytes = Data(text.utf8)
+                    // A first-time creation must never clobber a file that appeared since the check.
+                    try bytes.write(to: url, options: baseline == .missing ? .withoutOverwriting : .atomic)
+                    let saved = try snapshot(at: url)
+                    guard case .file(_, _, let persisted, _) = saved, persisted == bytes else { throw MemoFileIssue.changed }
+                    return saved
+                }
+            }
+            if let result { return try result.get() }
+            throw coordinationError ?? MemoFileIssue.unsafeDestination
+        }
+    }
+
+    func create(_ contents: Data, at url: URL) throws {
+        dispatchPrecondition(condition: .onQueue(queue))
+        try withScope(url) { try contents.write(to: url, options: .withoutOverwriting) }
+    }
+
+    private func snapshot(at url: URL) throws -> MemoSnapshot {
+        // Open the exact pinned path, refusing a symlink substituted after resolution.
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        if fd == -1 {
+            if errno == ENOENT { return .missing }
+            throw posixError()
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0 else { throw posixError() }
+        guard (opened.st_mode & S_IFMT) == S_IFREG else { throw MemoFileIssue.notRegular }
+        let bytes = try handle.readToEnd() ?? Data()
+        var current = stat()
+        guard lstat(url.path, &current) == 0,
+              opened.st_dev == current.st_dev, opened.st_ino == current.st_ino,
+              opened.st_size == current.st_size,
+              opened.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec,
+              opened.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec else { throw MemoFileIssue.changed }
+        guard let decoded = String(data: bytes, encoding: .utf8) else { throw MemoFileIssue.notPlainText }
+        let normalized = decoded.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        return .file(device: opened.st_dev, inode: opened.st_ino, bytes: bytes, text: normalized)
+    }
+
+    private func posixError() -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+
+    private func withScope<T>(_ url: URL, _ action: () throws -> T) rethrows -> T {
+        let opened = url.startAccessingSecurityScopedResource()
+        defer { if opened { url.stopAccessingSecurityScopedResource() } }
+        return try action()
+    }
+
+    func watch(_ target: MemoTarget, changed: @escaping (Result<MemoSnapshot, Error>) -> Void) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        stopWatching()
+        let version = watchVersion
+        let event: () -> Void = { [weak self] in
+            guard let self, self.watchVersion == version else { return }
+            let result = Result { try self.read(target) }
+            let currentInode = self.inode(target.fileURL, scope: target.scopeURL)
+            if currentInode != self.watchedInode {
+                self.watch(target, changed: changed)
+            } else {
+                changed(result)
+            }
+        }
+        // The directory remains observable when an editor swaps or removes the file's inode.
+        addWatch(target.fileURL.deletingLastPathComponent(), scope: target.scopeURL, event: event)
+        addWatch(target.fileURL, scope: target.scopeURL, event: event)
+        watchedInode = inode(target.fileURL, scope: target.scopeURL)
+        // Close the read-before-watch/atomic replacement gap without time-based event suppression.
+        changed(Result { try read(target) })
+    }
+
+    func stopWatching() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        watchVersion &+= 1
+        for source in sources { source.cancel() }
+        sources.removeAll()
+        watchedInode = nil
+    }
+
+    private func inode(_ url: URL, scope: URL) -> ino_t? {
+        withScope(scope) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { return nil }
+            return info.st_ino
+        }
+    }
+
+    private func addWatch(_ url: URL, scope: URL, event: @escaping () -> Void) {
+        let scoped = scope.startAccessingSecurityScopedResource()
+        let fd = open(url.path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else {
+            if scoped { scope.stopAccessingSecurityScopedResource() }
+            return
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .attrib, .extend, .revoke], queue: queue)
+        source.setCancelHandler {
+            close(fd) // This source owns this descriptor; it never reads a mutable shared descriptor.
+            if scoped { scope.stopAccessingSecurityScopedResource() }
+        }
+        source.setEventHandler(handler: event)
+        sources.append(source)
+        source.resume()
     }
 }

@@ -29,3 +29,6 @@ DerivedData/
 *.dSYM/
 
 # End of https://www.toptal.com/developers/gitignore/api/swift
+
+# Local compiler artifacts
+.swift-module-cache/

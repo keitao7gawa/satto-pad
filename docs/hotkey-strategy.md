@@ -1,47 +1,11 @@
 # Hotkey Strategy
 
-## Goal
-Adopt the [KeyboardShortcuts](https://github.com/sindresorhus/KeyboardShortcuts) package to manage SattoPad’s press-and-hold global shortcut. The library standardises recording, persistence, and activation while avoiding the pitfalls of Carbon APIs.
+Use KeyboardShortcuts for registration, recording, and persistence so the recorder and runtime share one binding. Keep the persisted shortcut name `toggleSattoPad` so existing bindings survive upgrades.
 
-## Scope
-- Add KeyboardShortcuts via Swift Package Manager.
-- Use `KeyboardShortcuts.onKeyDown`/`onKeyUp` to show and hide the overlay.
-- Embed `KeyboardShortcuts.Recorder` in the settings UI with reset/clear controls.
-- Remove legacy Carbon/EventTap/GlobalMonitor code paths once parity is confirmed.
+- Fresh settings initialize the default. A custom binding stays in the same settings key.
+- Clear the recorder or choose **ショートカットを無効にする** to turn the shortcut off. The library persists this as explicitly disabled, separate from an unset first launch. The editor remains available from the menu bar.
+- A shortcut disabled before this change was represented by an absent value. If the old app removed its key, it is indistinguishable from first launch and receives the default once; disable it again to keep it off.
 
-## Implementation Notes
-- Declare the toggle identifier in `KeyboardShortcuts.Name`:
-  ```swift
-  extension KeyboardShortcuts.Name {
-      static let toggleSattoPad = Self("toggleSattoPad")
-  }
-  ```
-- Initialise the default shortcut (`Cmd + Shift + T`) only when unset, typically in debug builds:
-  ```swift
-  if KeyboardShortcuts.getShortcut(for: .toggleSattoPad) == nil {
-      KeyboardShortcuts.setShortcut(.init(.t, modifiers: [.command, .shift]), for: .toggleSattoPad)
-  }
-  ```
-- Register listeners during app launch:
-  ```swift
-  KeyboardShortcuts.onKeyDown(for: .toggleSattoPad) { [weak self] in self?.overlayManager.show() }
-  KeyboardShortcuts.onKeyUp(for: .toggleSattoPad) { [weak self] in self?.overlayManager.hide() }
-  ```
-- Integrate the Recorder within SwiftUI settings and expose `Reset` and `Clear` buttons via `KeyboardShortcuts.reset`.
-- ホットキー押下時は `OverlayManager.update(text:)` を通じて MarkdownUI プレビュー用のテキスト変換とテーマ適用を行い、オーバーレイ表示をブロックしないようにする。
+See [overlay ownership](overlay-architecture.md) for the handoff from the shortcut to the editor.
 
-## UX Requirements
-- Provide guidance copy: “Press-and-hold shortcut to show SattoPad.”
-- Suggest conflict-safe combinations (e.g., `Ctrl + Option + Cmd + Y`).
-- Reflect the current shortcut in the UI and allow clearing to disable the gesture.
-
-## QA Checklist
-- Record → fire the shortcut across common apps (Finder, Safari, Xcode).
-- Verify reset/clear behaviour and persistence across restarts.
-- Ensure no duplicate firing after removing legacy handlers.
-- Confirm the overlay hides immediately on key up even when menus are open.
-
-## Risks & Mitigations
-- Shortcut conflicts: call out safe defaults and allow quick reassignment.
-- Corporate-managed Macs: document any policy restrictions around custom shortcuts.
-- Media keys unsupported: keep scope limited to standard key combinations.
+The [shortcut regression](../scripts/test-shortcut-settings.sh) checks persisted settings across processes. See [native checks](build-and-test.md#native-checks) for physical key delivery.

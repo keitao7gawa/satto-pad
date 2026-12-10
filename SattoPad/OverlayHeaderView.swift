@@ -2,90 +2,118 @@
 //  OverlayHeaderView.swift
 //  SattoPad
 //
-//  Extracted header view for the popover. Keeps layout compact and responsive
-//  without introducing a second row.
+//  Everyday header for the popover. The memo name leads; settings and
+//  secondary memo actions live in the trailing menu.
 //
 
 import SwiftUI
 import AppKit
-#if canImport(KeyboardShortcuts)
-import KeyboardShortcuts
-#endif
 
 struct OverlayHeaderView: View {
-    @Binding var overlayOpacity: Double
-    @Binding var overlayFontSize: Double
+    let memoName: String
+    let memoEntries: [CatalogEntry]
+    let selectedMemoID: UUID?
+    let canManageMemos: Bool
+
+    var selectMemo: (UUID) -> Void
+    var addMemo: () -> Void
+    var createMemo: () -> Void
+    var reloadFromDisk: () -> Void
+    var openSettings: () -> Void
+    var close: () -> Void
+    var aboutVisibilityChanged: (Bool) -> Void
+
     @State private var showAboutSheet: Bool = false
 
-    var saveLocation: () -> Void
-    var reloadFromDisk: () -> Void
-    var desktopMemoSettings: () -> Void
-    var close: () -> Void
-
     var body: some View {
-        HStack(spacing: HeaderLayoutConstants.headerSpacing) {
-            Spacer(minLength: 0)
+        HStack(spacing: 6) {
+            memoSelector
+                .font(.headline)
+                .layoutPriority(1)
 
-            // Opacity
-            VStack(spacing: 2) {
-                Text("透明度 \(Int((overlayOpacity * 100).rounded()))%")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .frame(width: HeaderLayoutConstants.opacitySliderWidth)
-                    .multilineTextAlignment(.center)
-                NativeSlider(value: $overlayOpacity, range: 0.05...1.0, isContinuous: true)
-                    .frame(width: HeaderLayoutConstants.opacitySliderWidth)
+            Spacer(minLength: 4)
+
+            Menu {
+                Button("既存のメモを追加…", action: addMemo)
+                    .disabled(!canManageMemos)
+                Button("空のメモを作成…", action: createMemo)
+                    .disabled(!canManageMemos)
+                Button("ファイルから再読み込み", action: reloadFromDisk)
+
+                Divider()
+
+                Button("設定…", action: openSettings)
+
+                Divider()
+
+                Button("About SattoPad") { showAboutSheet = true }
+                Button("終了する") { NSApplication.shared.terminate(nil) }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 12))
+                    .frame(width: 18, height: 18)
+                    .contentShape(Circle())
             }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("その他の操作")
 
-            // Font stepper (compact)
-            HStack(spacing: HeaderLayoutConstants.headerSpacing - 2) {
-                RepeatButton(onTap: { stepFont(-1) }, onRepeat: { stepFont(-1) }) {
-                    Image(systemName: "textformat.size.smaller").imageScale(.small)
-                }
-                Text("\(Int(overlayFontSize))pt")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: HeaderLayoutConstants.fontLabelMinWidth)
-                RepeatButton(onTap: { stepFont(+1) }, onRepeat: { stepFont(+1) }) {
-                    Image(systemName: "textformat.size.larger").imageScale(.small)
-                }
+            Button(action: close) {
+                Image(systemName: "xmark")
             }
-
-            // Hotkey recorder (when available)
-            #if canImport(KeyboardShortcuts)
-            KeyboardShortcuts.Recorder(for: .toggleSattoPad)
-            #endif
-
-            // Trailing pair: … + ×
-            HStack(spacing: HeaderLayoutConstants.trailingPairSpacing) {
-                Menu {
-                    Button("デスクトップ別メモ設定…", action: desktopMemoSettings)
-                    Divider()
-                    Button("保存先を選択…", action: saveLocation)
-                    Button("ファイルから再読み込み", action: reloadFromDisk)
-                    Divider()
-                    Button("About SattoPad", action: { showAboutSheet = true })
-                    Divider()
-                    Button("終了する", action: { NSApplication.shared.terminate(nil) })
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 12))
-                        .frame(width: HeaderLayoutConstants.trailingIconSize, height: HeaderLayoutConstants.trailingIconSize)
-                        .contentShape(Circle())
-                }
-                .menuStyle(.borderlessButton)
-
-                Button(action: close) { Image(systemName: "xmark") }
-                    .buttonStyle(.borderless)
-            }
+            .buttonStyle(.borderless)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("メモ編集を閉じる")
         }
         .sheet(isPresented: $showAboutSheet) {
             AboutView()
         }
+        .onChange(of: showAboutSheet) { _, open in
+            aboutVisibilityChanged(open)
+        }
     }
 
-    private func stepFont(_ delta: Double) {
-        overlayFontSize = max(8.0, min(36.0, overlayFontSize + delta))
+    @ViewBuilder
+    private var memoSelector: some View {
+        if memoEntries.count > 1 {
+            Menu {
+                ForEach(memoEntries) { entry in
+                    Button {
+                        selectMemo(entry.id)
+                    } label: {
+                        if entry.id == selectedMemoID {
+                            Label(menuTitle(for: entry), systemImage: "checkmark")
+                        } else {
+                            Text(menuTitle(for: entry))
+                        }
+                    }
+                    .accessibilityLabel(menuTitle(for: entry))
+                    .accessibilityValue(entry.id == selectedMemoID ? "選択中" : "")
+                    .accessibilityAddTraits(entry.id == selectedMemoID ? .isSelected : [])
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(memoName)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("メモを切り替え")
+            .accessibilityValue(memoName)
+        } else {
+            Text(memoName)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .accessibilityLabel("現在のメモ: \(memoName)")
+        }
+    }
+
+    private func menuTitle(for entry: CatalogEntry) -> String {
+        let duplicate = memoEntries.filter { $0.title == entry.title }.count > 1
+        return duplicate ? "\(entry.title) ・ \(entry.file.path)" : entry.title
     }
 }

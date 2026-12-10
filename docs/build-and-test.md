@@ -1,23 +1,48 @@
 # Build and Test Workflow
 
 ## Local Setup
-1. Install Xcode 15 or newer on macOS 12+. Ensure the `Command Line Tools` component is enabled from Xcode preferences.
+1. Install full Xcode with a macOS SDK that supports the app's deployment target of macOS 15.5. Xcode 27.2 (27B52), macOS SDK 27.2, and Swift 6.4.2 in Swift 5 language mode are the verified local baseline. The standalone Command Line Tools are not a substitute for Xcode.
 2. Clone the repository and open it in Xcode with `xed SattoPad.xcodeproj` or by double-clicking the project file.
+3. Use the tracked `Package.resolved` from the project workspace. Make dependency updates a deliberate, separately reviewed change.
 
-## Common Commands
-- `xcodebuild -scheme SattoPad -configuration Debug build`: Compiles the app for local development. Use the `Release` configuration before distributing binaries.
-- `xcodebuild test -scheme SattoPad -destination "platform=macOS"`: Runs the XCTest suite once a test target exists. Pass `-only-testing:SattoPadTests/MarkdownStoreTests` to focus on a subset.
-- `xcrun xctrace record --template 'Time Profiler' --launch SattoPad.app`: Profiles CPU usage during overlay activation.
+## Isolated Release Baseline
 
-## IDE Tips
-- Use the SattoPad scheme’s Run configuration to target `My Mac (Designed for)` and ensure the menu bar app launches correctly.
-- Toggle the Environment Overrides panel in Xcode to simulate different Accessibility permission states during debugging.
+Run this from a disposable clone or worktree. The build does not launch, install, notarize, or publish the app.
 
-## Continuous Integration
-- Reproduce the GitHub Actions workflow locally with `xcodebuild` to avoid CI regressions.
-- When adding new schemes or targets, mark them as shared so automation can discover them.
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+xcodebuild -checkFirstLaunchStatus
+scratch=$(mktemp -d)
+xcodebuild -resolvePackageDependencies -project SattoPad.xcodeproj -scheme SattoPad \
+  -clonedSourcePackagesDirPath "$scratch/packages" -onlyUsePackageVersionsFromResolvedFile
+xcodebuild -project SattoPad.xcodeproj -scheme SattoPad -configuration Release \
+  -destination 'generic/platform=macOS' -derivedDataPath "$scratch/DerivedData" \
+  -clonedSourcePackagesDirPath "$scratch/packages" -disableAutomaticPackageResolution \
+  -skipPackageUpdates CODE_SIGNING_ALLOWED=NO build
+```
 
-## Packaging & Distribution
-- Update signing identities in `SattoPad.xcodeproj` when preparing TestFlight or direct distribution builds.
-- Export notarized builds using `xcodebuild -scheme SattoPad -configuration Release archive` followed by `xcodebuild -exportArchive`. Document any required entitlements in the release notes.
-- See [release.md](release.md) for the GitHub Actions DMG workflow, including the `[release]` commit-message trigger and local packaging commands.
+For an offline repeat, skip the resolution command and use an isolated copy of the matching package checkout/cache. See the [candidate verification record](verification-2026-12-10.md) for the toolchain and architecture evidence.
+
+If Xcode fails before loading the project with a required `IDESimulatorFoundation` / `DVTDownloads` symbol, check first-launch status before debugging the app. On the baseline machine, Xcode 27.2 was installed over stale 16.4 system components. With approval to install Apple's components, `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer /usr/bin/xcodebuild -runFirstLaunch` updated them and resolved the error. It did not change the system-wide selected Xcode.
+
+## Regression checks
+
+Run without launching the installed app or touching user notes:
+
+```sh
+ruby tests/WorkflowSafety.rb
+bash scripts/test-storage.sh
+bash scripts/test-catalog.sh
+bash scripts/test-overlay.sh
+bash scripts/test-shortcut-settings.sh "$scratch/packages/checkouts/KeyboardShortcuts"
+```
+
+Run the shortcut fixture against the clean, locked KeyboardShortcuts checkout resolved above.
+
+[Verify Satto Pad](../.github/workflows/verify.yml) is the CI entry point.
+
+## Native checks
+
+Use a disposable app identity, test chord and dummy notes. Before distribution, check physical hold and release, click-away and Escape focus, position and size after relaunch, actual display disconnect, Markdown rendering in light and dark appearances, file selection and access loss, and edit-to-Quit save behavior. Run on the minimum supported macOS and Intel when claiming coverage there.
+
+Keep changes reviewable. Use the existing commit prefixes, record checks and gaps in the PR, include captures for visual changes, and call out settings migrations or entitlement changes.
