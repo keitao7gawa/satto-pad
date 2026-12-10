@@ -14,6 +14,7 @@ import Carbon.HIToolbox
 import KeyboardShortcuts
 #endif
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
@@ -41,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         // Preload markdown so overlay-only usage shows latest notes
         MemoAssignmentStore.shared.startTrackingSpaces()
+        observeMemoPreview()
         MarkdownStore.shared.loadOnLaunch()
         observeDesktopAssignmentChanges()
 
@@ -57,6 +59,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         #else
         registerDefaultHotKey()
         #endif
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let store = MarkdownStore.shared
+        guard store.hasPendingChanges || store.isSaving else { return .terminateNow }
+        DispatchQueue.main.async {
+            store.flush { saved in
+                sender.reply(toApplicationShouldTerminate: saved)
+                if !saved {
+                    let alert = NSAlert()
+                    alert.messageText = "未保存のメモがあります"
+                    alert.informativeText = "下書きを残すため終了しませんでした。メニューからメモを開き、保存を再試行するか下書きをコピーしてください。"
+                    alert.runModal()
+                }
+            }
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -103,7 +122,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func syncMarkdownStoreWithActiveDesktop() {
         let memoFile = MemoAssignmentStore.shared.memoFileForActiveDesktop()
         MarkdownStore.shared.activateMemoFile(memoFile)
-        OverlayManager.shared.update(text: MarkdownStore.shared.text)
+    }
+
+    private func observeMemoPreview() {
+        let store = MarkdownStore.shared
+        store.$text.combineLatest(store.$phase)
+            .map { MarkdownStore.previewText($0, phase: $1) }
+            .removeDuplicates()
+            .sink { OverlayManager.shared.update(text: $0) }
+            .store(in: &cancellables)
     }
 
     // MARK: - NSPopoverDelegate

@@ -53,8 +53,7 @@ struct DesktopMemoSettingsView: View {
             }
             Spacer()
             Button {
-                _ = assignmentStore.registerCurrentDesktop()
-                markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                registerCurrentDesktop()
             } label: {
                 Label("現在を登録", systemImage: "plus")
             }
@@ -80,8 +79,10 @@ struct DesktopMemoSettingsView: View {
                 Spacer()
                 Button {
                     if let url = MarkdownFilePicker.pickMarkdownFile() {
-                        _ = assignmentStore.updateDefaultMemoFile(to: url)
-                        markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                        markdownStore.afterSavingCurrentMemo {
+                            _ = assignmentStore.updateDefaultMemoFile(to: url)
+                            markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                        }
                     }
                 } label: {
                     Label("変更", systemImage: "folder")
@@ -98,8 +99,7 @@ struct DesktopMemoSettingsView: View {
                     .fontWeight(.semibold)
                 Spacer()
                 Button {
-                    _ = assignmentStore.registerCurrentDesktop()
-                    markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                    registerCurrentDesktop()
                 } label: {
                     Label("現在を追加", systemImage: "plus")
                 }
@@ -122,6 +122,13 @@ struct DesktopMemoSettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func registerCurrentDesktop() {
+        markdownStore.afterSavingCurrentMemo {
+            _ = assignmentStore.registerCurrentDesktop()
+            markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
         }
     }
 }
@@ -154,16 +161,14 @@ private struct DesktopAssignmentRow: View {
                 Spacer()
 
                 Button {
-                    assignmentStore.bindDesktopToCurrentSpace(desktop.id)
-                    markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                    updateAssignment { assignmentStore.bindDesktopToCurrentSpace(desktop.id) }
                 } label: {
                     Label("現在に紐付け", systemImage: "link")
                 }
                 .buttonStyle(.borderless)
 
                 Button(role: .destructive) {
-                    assignmentStore.removeDesktop(desktop.id)
-                    markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                    updateAssignment { assignmentStore.removeDesktop(desktop.id) }
                 } label: {
                     Image(systemName: "trash")
                 }
@@ -175,11 +180,9 @@ private struct DesktopAssignmentRow: View {
                     get: { desktop.usesDefaultFile },
                     set: { usesDefault in
                         if usesDefault {
-                            assignmentStore.setDesktopUsesDefault(desktop.id)
-                            markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                            updateAssignment { assignmentStore.setDesktopUsesDefault(desktop.id) }
                         } else if let url = MarkdownFilePicker.pickMarkdownFile() {
-                            _ = assignmentStore.updateDesktopMemoFile(desktop.id, to: url)
-                            markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                            updateAssignment { _ = assignmentStore.updateDesktopMemoFile(desktop.id, to: url) }
                         }
                     }
                 ))
@@ -201,8 +204,7 @@ private struct DesktopAssignmentRow: View {
 
                 Button {
                     if let url = MarkdownFilePicker.pickMarkdownFile() {
-                        _ = assignmentStore.updateDesktopMemoFile(desktop.id, to: url)
-                        markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+                        updateAssignment { _ = assignmentStore.updateDesktopMemoFile(desktop.id, to: url) }
                     }
                 } label: {
                     Label(desktop.memoFile == nil ? "個別指定" : "変更", systemImage: "folder")
@@ -216,6 +218,14 @@ private struct DesktopAssignmentRow: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(.quaternary)
         )
+    }
+
+    private func updateAssignment(_ change: @escaping () -> Void) {
+        markdownStore.afterSavingCurrentMemo {
+            guard assignmentStore.desktops.contains(where: { $0.id == desktop.id }) else { return }
+            change()
+            markdownStore.activateMemoFile(assignmentStore.memoFileForActiveDesktop())
+        }
     }
 }
 

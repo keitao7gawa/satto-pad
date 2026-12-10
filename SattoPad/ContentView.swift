@@ -14,7 +14,6 @@ import KeyboardShortcuts
 #endif
 
 struct ContentView: View {
-    @State private var memoText: String = ""
     @FocusState private var isEditorFocused: Bool
     @State private var escapeKeyMonitor: Any?
     @State private var overlayOpacity: Double = OverlaySettingsStore.opacity
@@ -23,7 +22,6 @@ struct ContentView: View {
     @StateObject private var mdStore = MarkdownStore.shared
     @StateObject private var assignmentStore = MemoAssignmentStore.shared
     @State private var showConfirmReload: Bool = false
-    @State private var showConfirmChangeLocation: Bool = false
     @State private var showErrorAlert: Bool = false
     @State private var errorMessage: String = ""
     @State private var showWarningAlert: Bool = false
@@ -32,11 +30,12 @@ struct ContentView: View {
     @State private var showDesktopMemoSettings: Bool = false
 
     var body: some View {
+        let generation = mdStore.editorGeneration
         VStack(alignment: .leading, spacing: 8) {
             OverlayHeaderView(
                 overlayOpacity: $overlayOpacity,
                 overlayFontSize: $overlayFontSize,
-                saveLocation: { requestSelectSaveLocation() },
+                saveLocation: { mdStore.selectSaveLocation() },
                 reloadFromDisk: { requestReload() },
                 desktopMemoSettings: { showDesktopMemoSettings = true },
                 close: { closePopover() }
@@ -44,7 +43,37 @@ struct ContentView: View {
             .padding(.horizontal, 8)
             .padding(.top, 8)
 
-            TextEditor(text: $memoText)
+            HStack {
+                Text(mdStore.fileName).lineLimit(1)
+                Spacer()
+                if mdStore.isSaving {
+                    Text("保存中…")
+                } else if mdStore.saveIsBlocked {
+                    Button("保存を再試行") { mdStore.saveNow() }
+                    Button("下書きをコピー") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(mdStore.text, forType: .string)
+                    }
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+
+            TextEditor(text: Binding(
+                get: { mdStore.text },
+                set: { mdStore.setTextAndScheduleAutosave($0, generation: generation) }
+            ))
+                .id(generation)
+                .disabled(mdStore.phase != .ready)
+                .overlay {
+                    if mdStore.phase != .ready {
+                        Text(mdStore.previewText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(8)
+                    }
+                }
                 .font(.body)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(8)
@@ -61,11 +90,7 @@ struct ContentView: View {
             isEditorFocused = true
             // When the popover opens, show overlay and allow drag to reposition
             OverlayManager.shared.setAdjustable(true)
-            mdStore.activateMemoFile(MemoAssignmentStore.shared.memoFileForActiveDesktop())
-            OverlayManager.shared.update(text: memoText)
             OverlayManager.shared.show()
-            // Load memo from disk
-            mdStore.loadOnLaunch()
             escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 // keyCode 53 == Escape
                 if event.keyCode == 53 {
@@ -85,17 +110,6 @@ struct ContentView: View {
             // Hide overlay and disable adjustments when popover closes
             OverlayManager.shared.hide()
             OverlayManager.shared.setAdjustable(false)
-        }
-        .onChange(of: memoText) { _, newValue in
-            OverlayManager.shared.update(text: newValue)
-            mdStore.setTextAndScheduleAutosave(newValue)
-        }
-        .onChange(of: mdStore.text) { _, newValue in
-            // Update editor with disk content when store loads
-            if memoText != newValue {
-                memoText = newValue
-                OverlayManager.shared.update(text: newValue)
-            }
         }
         .onChange(of: mdStore.lastErrorMessage) { _, newValue in
             guard let msg = newValue, !msg.isEmpty else { return }
@@ -137,16 +151,6 @@ struct ContentView: View {
         } message: {
             Text("保存されていない変更があります。破棄して再読み込みしますか？")
         }
-        .alert("未保存の変更", isPresented: $showConfirmChangeLocation) {
-            Button("破棄して保存先を変更", role: .destructive) {
-                // 直前に保存を明示し、未保存扱いを最小化
-                mdStore.saveNow()
-                mdStore.selectSaveLocation()
-            }
-            Button("キャンセル", role: .cancel) { }
-        } message: {
-            Text("保存されていない変更があります。破棄して保存先を変更しますか？")
-        }
         .alert("エラー", isPresented: $showErrorAlert) {
             Button("OK", role: .cancel) { }
         } message: {
@@ -177,14 +181,6 @@ struct ContentView: View {
             showConfirmReload = true
         } else {
             mdStore.reloadFromDisk()
-        }
-    }
-
-    private func requestSelectSaveLocation() {
-        if mdStore.hasPendingChanges {
-            showConfirmChangeLocation = true
-        } else {
-            mdStore.selectSaveLocation()
         }
     }
 
