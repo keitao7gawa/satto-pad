@@ -30,6 +30,13 @@ struct CatalogEntry: Codable, Identifiable {
     var file: MemoFileReference
     // Store the original mappings too: a merged entry may have multiple labels and valid bookmarks.
     fileprivate var previousSpaces: [DesktopAssignmentV1] = []
+
+    // Explicit so CatalogEntry(file:) stays usable outside this file; the synthesized
+    // memberwise initializer is fileprivate because of previousSpaces.
+    init(file: MemoFileReference) {
+        self.file = file
+        self.previousSpaces = []
+    }
     var id: UUID { file.id }
     var aliases: [String] { previousSpaces.map(\.name) }
     var title: String {
