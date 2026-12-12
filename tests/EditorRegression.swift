@@ -37,6 +37,7 @@ private struct Host: View {
 
     static func main() throws {
         _ = NSApplication.shared
+        checkHeaderTargets()
         let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let a = dir.appendingPathComponent("a.md"), b = dir.appendingPathComponent("b.md")
         try Data("🍵AxyzB".utf8).write(to: a)

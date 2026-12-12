@@ -30,7 +30,6 @@ struct OverlayHeaderView: View {
         HStack(spacing: 6) {
             memoSelector
                 .font(.headline)
-                .layoutPriority(1)
 
             Spacer(minLength: 4)
 
@@ -62,14 +61,18 @@ struct OverlayHeaderView: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 12))
-                    .frame(width: 18, height: 18)
-                    .contentShape(Circle())
+                    .frame(width: 28, height: 24)
+                    .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 28, height: 24)
             .accessibilityLabel("その他の操作")
 
             Button(action: close) {
                 Image(systemName: "xmark")
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .keyboardShortcut(.cancelAction)
