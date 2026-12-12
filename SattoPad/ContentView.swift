@@ -99,6 +99,7 @@ struct ContentView: View {
             memoEntries: memoEntries,
             selectedMemoID: catalog.state?.selectedID,
             canManageMemos: catalog.state != nil,
+            saveInProgress: mdStore.isSaving,
             selectMemo: { mdStore.selectMemo($0, in: catalog) },
             addMemo: { mdStore.pickMemo(in: catalog) },
             createMemo: { mdStore.createMemo(in: catalog) },
@@ -139,11 +140,7 @@ struct ContentView: View {
     private var statusLine: some View {
         if hasStatusContent {
             HStack(spacing: 6) {
-                if mdStore.isSaving {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("保存中…")
-                } else if mdStore.saveIsBlocked {
+                if mdStore.saveIsBlocked {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     Text("保存できません。下書きは保持されています。")
@@ -232,8 +229,7 @@ struct ContentView: View {
     }
 
     private var hasStatusContent: Bool {
-        mdStore.isSaving
-            || mdStore.saveIsBlocked
+        mdStore.saveIsBlocked
             || mdStore.phase == .loading
             || mdStore.phase == .unavailable
             || recovery != nil

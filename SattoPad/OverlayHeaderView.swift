@@ -14,6 +14,7 @@ struct OverlayHeaderView: View {
     let memoEntries: [CatalogEntry]
     let selectedMemoID: UUID?
     let canManageMemos: Bool
+    let saveInProgress: Bool
 
     var selectMemo: (UUID) -> Void
     var addMemo: () -> Void
@@ -32,6 +33,16 @@ struct OverlayHeaderView: View {
                 .layoutPriority(1)
 
             Spacer(minLength: 4)
+
+            ZStack {
+                if saveInProgress {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("保存中")
+                }
+            }
+            .frame(width: 16, height: 16)
+            .allowsHitTesting(false)
 
             Menu {
                 Button("既存のメモを追加…", action: addMemo)
