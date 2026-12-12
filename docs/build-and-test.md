@@ -32,6 +32,7 @@ Run without launching the installed app or touching user notes:
 ```sh
 ruby tests/WorkflowSafety.rb
 bash scripts/test-storage.sh
+bash scripts/test-editor.sh
 bash scripts/test-catalog.sh
 bash scripts/test-overlay.sh
 bash scripts/test-shortcut-settings.sh "$scratch/packages/checkouts/KeyboardShortcuts"

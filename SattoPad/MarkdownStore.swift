@@ -39,6 +39,8 @@ final class MarkdownStore: ObservableObject {
     @Published private(set) var fileName = ""
     @Published private(set) var editorGeneration: UInt64 = 0
     @Published private(set) var isSaving = false
+    @Published private(set) var isComposing = false
+    private weak var composingEditor: NSTextView?
     @Published private(set) var saveBlock: SaveBlock?
     @Published private(set) var selectionFailure: SelectionFailure?
     @Published var lastErrorMessage: String?
@@ -116,14 +118,34 @@ final class MarkdownStore: ObservableObject {
             nextSelection = nil
             return
         }
+        finishComposition()
         nextSelection = reference
         flush()
     }
 
+    func editorDidChange(_ editor: NSTextView, generation: UInt64) {
+        guard generation == editorGeneration, phase == .ready else { return }
+        let marked = editor.hasMarkedText()
+        if marked != isComposing {
+            composingEditor = marked ? editor : nil
+            isComposing = marked
+        }
+        guard !marked else { return }
+        setTextAndScheduleAutosave(editor.string, generation: generation)
+    }
+
+    /// Finish only at an explicit boundary (close, switch, quit), never on the autosave timer.
+    func finishComposition() {
+        composingEditor?.unmarkText()
+    }
+
     func setTextAndScheduleAutosave(_ newText: String, generation: UInt64? = nil) {
         guard phase == .ready, !reloadAfterWrite, generation == nil || generation == editorGeneration else { return }
-        guard text != newText else { return }
-        text = newText
+        if text != newText {
+            text = newText
+        } else if saveBlock == nil || hasPendingChanges {
+            return
+        }
         if saveBlock != nil, !hasPendingChanges, let document, let target = document.target {
             saveBlock = nil
             installMonitor(target, generation: document.generation)
@@ -132,7 +154,10 @@ final class MarkdownStore: ObservableObject {
         if !isSaving, saveBlock == nil { scheduleSave() }
     }
 
-    func saveNow() { flush() }
+    func saveNow() {
+        finishComposition()
+        flush()
+    }
 
     func flush(_ completion: ((Bool) -> Void)? = nil) {
         if let completion { flushWaiters.append(completion) }
@@ -214,6 +239,8 @@ final class MarkdownStore: ObservableObject {
     @discardableResult
     private func beginSelection(_ reference: MemoFileReference) -> UInt64 {
         cancelTimer()
+        composingEditor = nil
+        isComposing = false
         editorGeneration &+= 1
         let generation = editorGeneration
         phase = .loading
@@ -333,13 +360,13 @@ final class MarkdownStore: ObservableObject {
         switch result {
         case .success(let snapshot):
             if document?.baseline == snapshot { return } // includes our own write's verified bytes
-            if hasPendingChanges {
+            if hasPendingChanges || isComposing {
                 reportBlockedSave(MemoFileIssue.changed)
             } else {
                 applySnapshot(snapshot)
             }
         case .failure(let error):
-            if hasPendingChanges {
+            if hasPendingChanges || isComposing {
                 reportBlockedSave(error)
             } else {
                 phase = .unavailable
@@ -353,6 +380,7 @@ final class MarkdownStore: ObservableObject {
 
     /// Confirm the current draft is saved before mutating a manual destination setting.
     func afterSavingCurrentMemo(_ action: @escaping () -> Void) {
+        finishComposition()
         let generation = editorGeneration
         nextSelection = nil
         flush { [weak self] success in
@@ -482,7 +510,7 @@ final class MarkdownStore: ObservableObject {
                             self.lastErrorMessage = message
                         }
                     case .success(let (target, snapshot)):
-                        if self.hasPendingChanges || self.isSaving {
+                        if self.hasPendingChanges || self.isComposing || self.isSaving {
                             self.openCandidate(ref, intent: intent, in: catalog, failedID: failedID, recovery: recovery, commit: commit)
                             return
                         }

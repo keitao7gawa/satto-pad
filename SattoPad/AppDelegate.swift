@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let store = MarkdownStore.shared
+        store.finishComposition()
         guard store.hasPendingChanges || store.isSaving else { return .terminateNow }
         DispatchQueue.main.async {
             store.flush { saved in

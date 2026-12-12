@@ -15,7 +15,7 @@ struct ContentView: View {
     var openSettings: () -> Void = {}
     var aboutVisibilityChanged: (Bool) -> Void = { _ in }
 
-    @FocusState private var isEditorFocused: Bool
+    @State private var focusRequest: UInt = 0
     @StateObject private var mdStore = MarkdownStore.shared
     @StateObject private var catalog = MemoCatalog.shared
     @State private var showConfirmReload: Bool = false
@@ -31,33 +31,26 @@ struct ContentView: View {
 
             statusSection
 
-            TextEditor(text: Binding(
-                get: { mdStore.text },
-                set: { mdStore.setTextAndScheduleAutosave($0, generation: generation) }
-            ))
+            MemoEditor(store: mdStore, generation: generation, focusRequest: focusRequest)
             .id(generation)
-            .disabled(mdStore.phase != .ready)
             .overlay(alignment: .topLeading) {
                 editorOverlay
                     .padding(8)
                     .allowsHitTesting(false)
             }
-            .font(.body)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(8)
-            .focused($isEditorFocused)
-            .accessibilityLabel("メモ本文")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             refreshShortcutHint()
             consumeStoreMessages()
-            isEditorFocused = true
+            focusRequest &+= 1
         }
         .onReceive(NotificationCenter.default.publisher(for: .sattoPadEditorWillShow)) { _ in
             refreshShortcutHint()
             consumeStoreMessages()
-            isEditorFocused = true
+            focusRequest &+= 1
         }
         .onReceive(NotificationCenter.default.publisher(for: .sattoPadShortcutDidChange)) { _ in
             refreshShortcutHint()
@@ -203,7 +196,7 @@ struct ContentView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.leading)
-        } else if mdStore.text.isEmpty {
+        } else if mdStore.text.isEmpty && !mdStore.isComposing {
             VStack(alignment: .leading, spacing: 4) {
                 Text("ここに入力…")
                 if let shortcutHint {
@@ -283,7 +276,7 @@ struct ContentView: View {
     }
 
     private func requestReload() {
-        if mdStore.hasPendingChanges {
+        if mdStore.hasPendingChanges || mdStore.isComposing {
             showConfirmReload = true
         } else {
             mdStore.reloadFromDisk()
